@@ -24,14 +24,13 @@ import {
   ChevronDownIcon,
   ComposeIcon,
   ExpandIcon,
-  GearIcon,
+  PinIcon,
   PlusIcon,
   SendIcon,
   StopIcon,
 } from "../components/Icons";
 import { ModelEffortPicker } from "../components/ModelEffortPicker";
 import { ImageLightbox } from "../components/ImageLightbox";
-import { SettingsModal } from "../components/SettingsModal";
 
 export const SidePanelApp: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -65,7 +64,6 @@ export const SidePanelApp: React.FC = () => {
   const [prompt, setPrompt] = useState("");
 
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -80,6 +78,9 @@ export const SidePanelApp: React.FC = () => {
     }, 4000);
   }, []);
   const [mentionTabs, setMentionTabs] = useState<TabContext[] | null>(null);
+  const [mentionAllTabs, setMentionAllTabs] = useState<TabContext[]>([]);
+  const [mentionQuery, setMentionQuery] = useState("");
+  const [mentionIndex, setMentionIndex] = useState(0);
 
   const openImagePreview = useCallback((src: string, name = "Preview") => {
     chrome.runtime.sendMessage({ type: "preview_image", src, name }, (resp?: { ok?: boolean }) => {
@@ -153,6 +154,7 @@ export const SidePanelApp: React.FC = () => {
         hist[key] = {
           sessionId: override.sessionId !== undefined ? override.sessionId : cur.sessionId,
           needsFork: override.needsFork !== undefined ? override.needsFork : cur.needsFork,
+          pinned: hist[key]?.pinned,
           title: override.title !== undefined ? override.title : cur.sessionTitle,
           messages: override.messages !== undefined ? override.messages : cur.messages,
           totalTokens: override.totalTokens !== undefined ? override.totalTokens : cur.totalTokens,
@@ -283,6 +285,27 @@ export const SidePanelApp: React.FC = () => {
     };
     chrome.runtime.onMessage.addListener(onRuntimeMsg);
 
+    const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area !== "local") return;
+      if (changes.settings?.newValue) {
+        const next = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue as Partial<AppSettings>) };
+        setSettings(next);
+        applyTheme(next.theme);
+        setIncludeTabContext(next.includeTabByDefault);
+        if (next.defaultModel) {
+          setSelectedModel(next.defaultModel);
+          setSelectedEffort(next.defaultEffort || "");
+        }
+      }
+      if (Array.isArray(changes.quickPrompts?.newValue)) {
+        setQuickPrompts(changes.quickPrompts.newValue as QuickPrompt[]);
+      }
+      if (changes.chatHistory?.newValue) {
+        setChatHistory(changes.chatHistory.newValue as Record<string, ChatEntry>);
+      }
+    };
+    chrome.storage.onChanged.addListener(onStorageChanged);
+
     // Connect Native Messaging
     let port: chrome.runtime.Port | null = null;
     try {
@@ -338,7 +361,13 @@ export const SidePanelApp: React.FC = () => {
             const step: WorkStep =
               msg.type === "thinking"
                 ? { name: "thinking", status: "", detail: msg.text || "" }
-                : { name: msg.name || "tool", status: msg.status || "", detail: msg.detail || "" };
+                : {
+                    name: msg.name || "tool",
+                    status: msg.status || "",
+                    detail: msg.detail || "",
+                    url: msg.url || undefined,
+                    urls: Array.isArray(msg.urls) ? msg.urls : undefined,
+                  };
             if (workRef.current) {
               workRef.current.steps.push(step);
               const secs = Math.max(1, Math.round((Date.now() - workRef.current.startedAt) / 1000));
@@ -489,6 +518,7 @@ export const SidePanelApp: React.FC = () => {
       chrome.tabs.onActivated.removeListener(onTabActivated);
       chrome.tabs.onUpdated.removeListener(onTabUpdated);
       chrome.runtime.onMessage.removeListener(onRuntimeMsg);
+      chrome.storage.onChanged.removeListener(onStorageChanged);
       port?.disconnect();
     };
   }, [finishWork, loadChatByKey, persistChat, refreshActiveTab, scrollToBottom, showToast]);
@@ -549,6 +579,78 @@ export const SidePanelApp: React.FC = () => {
     }
   };
 
+  const dispatchToHost = (
+    apiPrompt: string,
+    opts: {
+      tabContext: TabContext | null;
+      extraTabs: TabContext[];
+      selectedQuote?: string;
+      files?: AttachmentItem[];
+    }
+  ) => {
+    if (!portRef.current) return;
+    setIsStreaming(true);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      if (!workRef.current) return;
+      const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const latest = workRef.current.steps[workRef.current.steps.length - 1];
+      setLiveWork({
+        summary: latest ? `Working · ${secs}s · ${latest.name}` : `Working · ${secs}s`,
+        steps: workRef.current.steps.slice(),
+      });
+    }, 500);
+    workRef.current = { startedAt, steps: [], timer };
+    setLiveWork({ summary: "Working · 0s", steps: [] });
+
+    const modelWithEffort = selectedModel && selectedEffort ? `${selectedModel}#${selectedEffort}` : selectedModel;
+    portRef.current.postMessage({
+      type: "send_message",
+      sessionId,
+      fork: Boolean(needsFork && sessionId),
+      model: modelWithEffort,
+      prompt: apiPrompt,
+      files: opts.files || [],
+      tabContext: opts.tabContext,
+      selectedQuote: opts.selectedQuote || "",
+      extraTabs: opts.extraTabs,
+      autoApprove: true,
+      agent: settings.agent,
+      cwd: settings.cwd,
+    });
+    setTimeout(scrollToBottom, 20);
+  };
+
+  const handleRegenerate = (assistantIdx: number) => {
+    if (isStreaming || !portRef.current) return;
+    // Find the preceding user message
+    let userIdx = assistantIdx - 1;
+    while (userIdx >= 0 && messages[userIdx].role !== "user") userIdx--;
+    if (userIdx < 0) return;
+    const userMsg = messages[userIdx];
+    const trimmedMsgs = messages.slice(0, userIdx + 1);
+    setMessages(trimmedMsgs);
+    persistChat({ messages: trimmedMsgs });
+    dispatchToHost(userMsg.text, {
+      tabContext: userMsg.tabContext || null,
+      extraTabs: userMsg.extraTabs || [],
+    });
+  };
+
+  const handleEditMessage = (userIdx: number, newText: string) => {
+    if (isStreaming || !portRef.current) return;
+    const oldMsg = messages[userIdx];
+    if (!oldMsg || oldMsg.role !== "user") return;
+    const updatedUser: ChatMessage = { ...oldMsg, text: newText };
+    const trimmedMsgs = [...messages.slice(0, userIdx), updatedUser];
+    setMessages(trimmedMsgs);
+    persistChat({ messages: trimmedMsgs });
+    dispatchToHost(newText, {
+      tabContext: updatedUser.tabContext || null,
+      extraTabs: updatedUser.extraTabs || [],
+    });
+  };
+
   const sendCurrentPrompt = () => {
     if (isStreaming) {
       portRef.current?.postMessage({ type: "abort" });
@@ -574,7 +676,7 @@ export const SidePanelApp: React.FC = () => {
       text: apiPrompt,
       tabContext: includeTabContext && activeTab ? { ...activeTab } : null,
       extraTabs: mentionedTabs.slice(),
-      attachments: attachments.map((a) => ({ name: a.name, mime: a.mime, previewUrl: a.previewUrl })),
+      attachments: attachments.map((a) => ({ name: a.name, displayName: a.displayName, mime: a.mime, previewUrl: a.previewUrl })),
     };
     const nextMsgs = [...messages, userMsg];
 
@@ -583,45 +685,24 @@ export const SidePanelApp: React.FC = () => {
     setMessages(nextMsgs);
     persistChat({ key: chatKey, title: nextTitle, messages: nextMsgs });
 
+    const filesToSend = attachments.slice();
+    const extraTabsToSend = mentionedTabs.slice();
+    const quoteToSend = selectedQuote || "";
+
     setPrompt("");
     setActiveQuickPrompt(null);
     setSlashQuery(null);
-    if (inputRef.current) inputRef.current.style.height = "auto";
-    setIsStreaming(true);
-
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      if (!workRef.current) return;
-      const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const latest = workRef.current.steps[workRef.current.steps.length - 1];
-      setLiveWork({
-        summary: latest ? `Working · ${secs}s · ${latest.name}` : `Working · ${secs}s`,
-        steps: workRef.current.steps.slice(),
-      });
-    }, 500);
-    workRef.current = { startedAt, steps: [], timer };
-    setLiveWork({ summary: "Working · 0s", steps: [] });
-
-    const modelWithEffort = selectedModel && selectedEffort ? `${selectedModel}#${selectedEffort}` : selectedModel;
-    portRef.current.postMessage({
-      type: "send_message",
-      sessionId,
-      fork: Boolean(needsFork && sessionId),
-      model: modelWithEffort,
-      prompt: apiPrompt,
-      files: attachments.slice(),
-      tabContext: includeTabContext ? activeTab : null,
-      selectedQuote: selectedQuote || "",
-      extraTabs: mentionedTabs.slice(),
-      autoApprove: true,
-      agent: settings.agent,
-      cwd: settings.cwd,
-    });
-
     setAttachments([]);
     setMentionedTabs([]);
     setSelectedQuote(null);
-    setTimeout(scrollToBottom, 20);
+    if (inputRef.current) inputRef.current.style.height = "auto";
+
+    dispatchToHost(apiPrompt, {
+      tabContext: includeTabContext ? activeTab : null,
+      extraTabs: extraTabsToSend,
+      selectedQuote: quoteToSend,
+      files: filesToSend,
+    });
   };
 
   const slashMatches =
@@ -655,28 +736,76 @@ export const SidePanelApp: React.FC = () => {
       const q = match[1].toLowerCase();
       try {
         const tabs = await chrome.tabs.query({ currentWindow: true });
-        const list: TabContext[] = tabs
+        const allWeb = tabs
           .filter((t) => t.url && !t.url.startsWith("chrome://") && !t.url.startsWith("ardia://") && !t.url.startsWith("chrome-extension://"))
-          .filter((t) => !q || (t.title || "").toLowerCase().includes(q) || (t.url || "").toLowerCase().includes(q))
-          .slice(0, 12)
           .map((t) => {
             let domain = "";
             try { domain = new URL(t.url!).hostname.replace(/^www\./, ""); } catch {}
             return { title: t.title || domain, url: t.url!, domain, favIconUrl: t.favIconUrl || "" };
           });
-        setMentionTabs(list);
+        const filtered = q
+          ? allWeb.filter((t) => t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q))
+          : allWeb;
+        setMentionQuery(q);
+        setMentionAllTabs(allWeb);
+        setMentionTabs(filtered.slice(0, 20));
+        setMentionIndex(0);
       } catch {
+        setMentionQuery(q);
+        setMentionAllTabs([]);
         setMentionTabs([]);
+        setMentionIndex(0);
       }
     } else {
       setMentionTabs(null);
+      setMentionQuery("");
     }
   };
 
+  type MentionOption = { kind: "all"; tabs: TabContext[] } | { kind: "tab"; tab: TabContext };
+  const showMentionAll = mentionAllTabs.length > 1 && (mentionQuery === "" || "all".startsWith(mentionQuery));
+  const mentionOptions: MentionOption[] =
+    mentionTabs !== null
+      ? [
+          ...(showMentionAll ? [{ kind: "all" as const, tabs: mentionAllTabs }] : []),
+          ...mentionTabs.map((tab) => ({ kind: "tab" as const, tab })),
+        ]
+      : [];
+
+  const selectMentionOption = (opt: MentionOption) => {
+    if (opt.kind === "all") {
+      if (activeTab && opt.tabs.some((t) => t.url === activeTab.url)) {
+        setIncludeTabContext(true);
+      }
+      setMentionedTabs((prev) => {
+        const existing = new Set(prev.map((x) => x.url));
+        const toAdd = opt.tabs.filter((t) => !existing.has(t.url) && t.url !== activeTab?.url);
+        return [...prev, ...toAdd];
+      });
+    } else if (opt.tab.url === activeTab?.url) {
+      setIncludeTabContext(true);
+    } else {
+      if (!mentionedTabs.some((x) => x.url === opt.tab.url)) {
+        setMentionedTabs((prev) => [...prev, opt.tab]);
+      }
+    }
+    setPrompt((p) => p.replace(/(^|\s)@[^\s]*$/, "$1"));
+    setMentionTabs(null);
+    setMentionQuery("");
+    setMentionIndex(0);
+    inputRef.current?.focus();
+  };
+
   const savedSessions = Object.entries(chatHistory)
-    .map(([id, val]) => ({ id, title: val.title || "Untitled chat", updatedAt: val.updatedAt || 0, count: (val.messages || []).length }))
+    .map(([id, val]) => ({
+      id,
+      title: val.title || "Untitled chat",
+      pinned: Boolean(val.pinned),
+      updatedAt: val.updatedAt || 0,
+      count: (val.messages || []).length,
+    }))
     .filter((e) => e.count > 0)
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
     .slice(0, 25);
 
   return (
@@ -714,6 +843,7 @@ export const SidePanelApp: React.FC = () => {
                       }}
                     >
                       <span>{s.title}</span>
+                      {s.pinned && <PinIcon className="pin-indicator" />}
                     </button>
                   ))
                 )}
@@ -737,9 +867,6 @@ export const SidePanelApp: React.FC = () => {
           >
             <ExpandIcon />
           </button>
-          <button className="icon-btn" type="button" title="Settings" onClick={() => setSettingsOpen(true)}>
-            <GearIcon />
-          </button>
         </div>
       </header>
 
@@ -752,7 +879,15 @@ export const SidePanelApp: React.FC = () => {
             {hostStatus.error && <div className="connection-banner">{hostStatus.error}</div>}
           </div>
         ) : (
-          <ChatMessages messages={messages} liveWork={liveWork} streamingText={streamingText} onPreviewImage={openImagePreview} />
+          <ChatMessages
+            messages={messages}
+            liveWork={liveWork}
+            streamingText={streamingText}
+            isStreaming={isStreaming}
+            onPreviewImage={openImagePreview}
+            onRegenerate={handleRegenerate}
+            onEditMessage={handleEditMessage}
+          />
         )}
       </main>
 
@@ -789,32 +924,43 @@ export const SidePanelApp: React.FC = () => {
 
           {mentionTabs !== null && (
             <div className="dropdown-menu mention-menu" role="listbox" onClick={(e) => e.stopPropagation()}>
-              <div className="dropdown-header">Attach open tab</div>
+              <div className="dropdown-header">Attach Open Tabs</div>
               <div className="dropdown-list">
-                {mentionTabs.length === 0 ? (
+                {mentionOptions.length === 0 ? (
                   <div className="dropdown-empty">No matching open tabs</div>
                 ) : (
-                  mentionTabs.map((t) => (
-                    <button
-                      key={t.url}
-                      type="button"
-                      className="dropdown-item mention-item"
-                      onClick={() => {
-                        if (!mentionedTabs.some((x) => x.url === t.url)) {
-                          setMentionedTabs((prev) => [...prev, t]);
-                        }
-                        setPrompt((p) => p.replace(/(^|\s)@[^\s]*$/, "$1"));
-                        setMentionTabs(null);
-                        inputRef.current?.focus();
-                      }}
-                    >
-                      {t.favIconUrl && <img className="mention-favicon" src={t.favIconUrl} alt="" />}
-                      <div className="mention-text">
-                        <div className="mention-title">{t.title}</div>
-                        <div className="mention-domain">{t.domain}</div>
-                      </div>
-                    </button>
-                  ))
+                  mentionOptions.map((opt, idx) =>
+                    opt.kind === "all" ? (
+                      <button
+                        key="__all__"
+                        type="button"
+                        className={`dropdown-item mention-item ${idx === mentionIndex ? "active" : ""}`}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        onClick={() => selectMentionOption(opt)}
+                      >
+                        <div className="mention-text">
+                          <div className="mention-title" style={{ color: "var(--brand-primary)", fontWeight: 600 }}>
+                            @all — All Open Tabs ({opt.tabs.length})
+                          </div>
+                          <div className="mention-domain">Attach every open tab in this window</div>
+                        </div>
+                      </button>
+                    ) : (
+                      <button
+                        key={opt.tab.url}
+                        type="button"
+                        className={`dropdown-item mention-item ${idx === mentionIndex ? "active" : ""}`}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        onClick={() => selectMentionOption(opt)}
+                      >
+                        {opt.tab.favIconUrl && <img className="mention-favicon" src={opt.tab.favIconUrl} alt="" />}
+                        <div className="mention-text">
+                          <div className="mention-title">{opt.tab.title}</div>
+                          <div className="mention-domain">{opt.tab.domain}</div>
+                        </div>
+                      </button>
+                    )
+                  )
                 )}
               </div>
             </div>
@@ -822,12 +968,9 @@ export const SidePanelApp: React.FC = () => {
 
           <div className="context-row">
             {activeTab && includeTabContext && (
-              <div className="tab-pill">
+              <div className="tab-pill" title={activeTab.title}>
                 {activeTab.favIconUrl && <img className="tab-favicon" src={activeTab.favIconUrl} alt="" />}
-                <div className="tab-meta">
-                  <div className="tab-title">{activeTab.title}</div>
-                  <div className="tab-domain">{activeTab.domain}</div>
-                </div>
+                <span className="tab-title">{activeTab.title}</span>
                 <button className="pill-close" type="button" title="Exclude active tab" onClick={() => setIncludeTabContext(false)}>
                   ×
                 </button>
@@ -838,21 +981,24 @@ export const SidePanelApp: React.FC = () => {
                 + Attach active tab
               </button>
             )}
+            {mentionedTabs.map((t, i) => (
+              <div key={t.url} className="tab-pill" title={t.title}>
+                {t.favIconUrl && <img className="tab-favicon" src={t.favIconUrl} alt="" />}
+                <span className="tab-title">{t.title}</span>
+                <button
+                  className="pill-close"
+                  type="button"
+                  title="Remove tab"
+                  onClick={() => setMentionedTabs((p) => p.filter((_, idx) => idx !== i))}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
             {selectedQuote && (
               <div className="quote-chip" title={selectedQuote}>
                 <span className="quote-text">“{selectedQuote}”</span>
                 <button className="pill-close" type="button" onClick={() => setSelectedQuote(null)}>×</button>
-              </div>
-            )}
-            {mentionedTabs.length > 0 && (
-              <div className="attachment-chips">
-                {mentionedTabs.map((t, i) => (
-                  <div key={t.url} className="attach-chip">
-                    {t.favIconUrl && <img className="attach-thumb" src={t.favIconUrl} alt="" />}
-                    <span>@{t.title.slice(0, 22)}</span>
-                    <button className="pill-close" type="button" onClick={() => setMentionedTabs((p) => p.filter((_, idx) => idx !== i))}>×</button>
-                  </div>
-                ))}
               </div>
             )}
             {attachments.length > 0 && (
@@ -927,6 +1073,32 @@ export const SidePanelApp: React.FC = () => {
                   e.preventDefault();
                   setSlashQuery(null);
                   return;
+                }
+              }
+              if (mentionTabs !== null) {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setMentionTabs(null);
+                  setMentionQuery("");
+                  return;
+                }
+                if (mentionOptions.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i + 1) % mentionOptions.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+                    return;
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    const chosen = mentionOptions[mentionIndex] || mentionOptions[0];
+                    if (chosen) selectMentionOption(chosen);
+                    return;
+                  }
                 }
               }
               if (e.key === "Backspace" && !prompt && activeQuickPrompt) {
@@ -1015,30 +1187,6 @@ export const SidePanelApp: React.FC = () => {
           </div>
         </div>
       </footer>
-
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        onSaveSettings={(next) => {
-          setSettings(next);
-          applyTheme(next.theme);
-          setIncludeTabContext(next.includeTabByDefault);
-          if (next.defaultModel) {
-            handleSelectModel(next.defaultModel);
-            handleSelectEffort(next.defaultEffort || "");
-          }
-          chrome.storage.local.set({ settings: next });
-        }}
-        quickPrompts={quickPrompts}
-        onUpdateQuickPrompts={(next) => {
-          setQuickPrompts(next);
-          chrome.storage.local.set({ quickPrompts: next });
-        }}
-        models={models}
-        hostStatus={hostStatus}
-        showStatusPills
-      />
 
       <ImageLightbox
         src={fallbackPreview?.src || null}

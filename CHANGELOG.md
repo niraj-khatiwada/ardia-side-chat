@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-05
+
+### Added
+- **Regenerate & Edit Previous Prompt:** Added regenerate (`↻`) on assistant replies and inline edit (`✎`) on user messages in both SidePanel and Full-Page chat.
+- **Attach All Open Tabs (`@all`) & Keyboard Navigation:** Typing `@` auto-selects the first match (`@all` or first matching tab), supports `↑`/`↓`/`Enter`/`Esc`, and attaches on `Enter` without sending the chat.
+- **Sent Tab Badges & Chat Pinning:** Added clickable favicon + title pills above sent user bubbles showing attached tabs, plus **Pin / Unpin** in Full-Page `⋯` options with pinned-first sorting in both Full-Page and SidePanel.
+- **Rich Tool Activity & Source Links:** Fixed `opencode-host.mjs` to read real tool inputs (`command`, `url`, `query`, `filePath`, `pattern`) ahead of OpenCode's redundant `state.title`, rendering clickable `webfetch`/`websearch` URLs and source pills in Tool Activity, chat step drawers, and Full-Page **Tabs & Links**.
+
+### Changed
+- **Unified Tab Pill UI:** Made active and `@`-mentioned tab pills match as clean single-line favicon + title chips (removing domain subtitles and `@` prefixes) and deduplicated re-selecting the active tab.
+- **Cleaner Side Panel Header:** Removed Settings from the Side Panel (accessible from Full-Page chat) and added live `chrome.storage.onChanged` sync between Full-Page and SidePanel.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added

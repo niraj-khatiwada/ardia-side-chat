@@ -278,22 +278,62 @@ function handleSendMessage(msg) {
       } else if (ev.type === "tool_use" || ev.type === "tool" || ev.part?.type === "tool") {
         const toolName = ev.part?.tool || ev.tool || ev.name || "tool";
         const status = ev.part?.state?.status || ev.status || "running";
-        const inp = ev.part?.state?.input || ev.input || {};
-        const detail =
-          ev.part?.state?.title ||
+        const state = ev.part?.state || {};
+        const inp = state.input || ev.input || {};
+
+        const stateTitle =
+          typeof state.title === "string" &&
+          state.title.trim() &&
+          state.title.trim().toLowerCase() !== String(toolName).toLowerCase()
+            ? state.title.trim()
+            : "";
+
+        const rawUrl = inp.url || inp.uri || inp.link || "";
+        const primaryUrl =
+          typeof rawUrl === "string" && /^https?:\/\//i.test(rawUrl.trim())
+            ? rawUrl.trim()
+            : "";
+
+        const rawDetail =
           inp.command ||
-          inp.filePath ||
-          inp.path ||
-          inp.url ||
+          inp.cmd ||
+          primaryUrl ||
           inp.query ||
-          inp.name ||
+          inp.search ||
+          inp.q ||
+          inp.filePath ||
+          inp.file_path ||
+          inp.path ||
+          inp.file ||
           inp.pattern ||
+          inp.glob ||
+          stateTitle ||
+          inp.description ||
+          inp.name ||
           "";
+
+        // Collect source URLs for web fetch / web search tools
+        const urlSet = new Set();
+        if (primaryUrl) urlSet.add(primaryUrl);
+        const lowerTool = String(toolName).toLowerCase();
+        if (lowerTool.includes("web") || lowerTool.includes("fetch") || lowerTool.includes("search")) {
+          const outText = typeof state.output === "string" ? state.output : "";
+          const found = outText.match(/https?:\/\/[^\s<>"{}|\\^`[\]()]+/g) || [];
+          for (const u of found) {
+            const cleaned = u.replace(/[.,;:!?'"`)\]]+$/, "");
+            if (cleaned.startsWith("http")) urlSet.add(cleaned);
+            if (urlSet.size >= 8) break;
+          }
+        }
+        const urls = Array.from(urlSet);
+
         sendMessage({
           type: "tool",
           name: toolName,
           status,
-          detail: typeof detail === "string" ? detail.trim().slice(0, 140) : "",
+          detail: typeof rawDetail === "string" ? rawDetail.trim().slice(0, 220) : "",
+          url: primaryUrl || undefined,
+          urls: urls.length > 0 ? urls : undefined,
         });
       } else if (ev.type === "step_finish" || ev.type === "usage" || ev.part?.type === "step-finish" || ev.part?.tokens || ev.tokens) {
         const t = ev.part?.tokens || ev.tokens || ev.usage || null;

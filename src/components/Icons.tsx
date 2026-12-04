@@ -125,3 +125,16 @@ export const SidebarToggleIcon: React.FC = () => (
     <path d="M12.5 4v12" stroke="currentColor" strokeWidth="1.5" />
   </svg>
 );
+
+export const RefreshIcon: React.FC = () => (
+  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M13 8a5 5 0 1 1-1.3-3.4M13 3v2.5h-2.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+export const PinIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg className={className} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M9.8 2.2l4 4-1.2 1.2-.8-.3-2.5 2.5.4 1.8-1 1-2.6-2.6-3.2 3.2-.7-.7 3.2-3.2-2.6-2.6 1-1 1.8.4 2.5-2.5-.3-.8 1.2-1.2Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+  </svg>
+);
+

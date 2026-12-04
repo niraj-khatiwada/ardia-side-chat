@@ -21,6 +21,7 @@ import { ChatMessages } from "../components/ChatMessages";
 import {
   ComposeIcon,
   GearIcon,
+  PinIcon,
   PlusIcon,
   SendIcon,
   SidebarToggleIcon,
@@ -98,6 +99,7 @@ export const FullPageApp: React.FC = () => {
       nextHist[key] = {
         sessionId: override.sessionId !== undefined ? override.sessionId : cur.sessionId,
         needsFork: override.needsFork !== undefined ? override.needsFork : cur.needsFork,
+        pinned: nextHist[key]?.pinned,
         title: override.title !== undefined ? override.title : cur.chatTitle,
         messages: override.messages !== undefined ? override.messages : cur.messages,
         totalTokens: override.totalTokens !== undefined ? override.totalTokens : cur.totalTokens,
@@ -183,7 +185,13 @@ export const FullPageApp: React.FC = () => {
             const step: WorkStep =
               msg.type === "thinking"
                 ? { name: "thinking", status: "", detail: msg.text || "" }
-                : { name: msg.name || "tool", status: msg.status || "", detail: msg.detail || "" };
+                : {
+                    name: msg.name || "tool",
+                    status: msg.status || "",
+                    detail: msg.detail || "",
+                    url: msg.url || undefined,
+                    urls: Array.isArray(msg.urls) ? msg.urls : undefined,
+                  };
             if (workRef.current) {
               workRef.current.steps.push(step);
               const secs = Math.max(1, Math.round((Date.now() - workRef.current.startedAt) / 1000));
@@ -292,6 +300,54 @@ export const FullPageApp: React.FC = () => {
         )
       : [];
 
+  const dispatchToHost = (apiPrompt: string, files: AttachmentItem[] = []) => {
+    if (!portRef.current) return;
+    setIsStreaming(true);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      if (!workRef.current) return;
+      const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      setLiveWork({ summary: `Working · ${secs}s`, steps: workRef.current.steps.slice() });
+    }, 500);
+    workRef.current = { startedAt, steps: [], timer };
+    setLiveWork({ summary: "Working · 0s", steps: [] });
+
+    const modelWithEffort = selectedModel && selectedEffort ? `${selectedModel}#${selectedEffort}` : selectedModel;
+    portRef.current.postMessage({
+      type: "send_message",
+      sessionId,
+      fork: Boolean(needsFork && sessionId),
+      model: modelWithEffort,
+      prompt: apiPrompt,
+      files,
+      autoApprove: true,
+      agent: settings.agent,
+      cwd: settings.cwd,
+    });
+  };
+
+  const handleRegenerate = (assistantIdx: number) => {
+    if (isStreaming || !portRef.current) return;
+    let userIdx = assistantIdx - 1;
+    while (userIdx >= 0 && messages[userIdx].role !== "user") userIdx--;
+    if (userIdx < 0) return;
+    const userMsg = messages[userIdx];
+    const trimmedMsgs = messages.slice(0, userIdx + 1);
+    setMessages(trimmedMsgs);
+    persist({ messages: trimmedMsgs });
+    dispatchToHost(userMsg.text);
+  };
+
+  const handleEditMessage = (userIdx: number, newText: string) => {
+    if (isStreaming || !portRef.current) return;
+    const oldMsg = messages[userIdx];
+    if (!oldMsg || oldMsg.role !== "user") return;
+    const trimmedMsgs = [...messages.slice(0, userIdx), { ...oldMsg, text: newText }];
+    setMessages(trimmedMsgs);
+    persist({ messages: trimmedMsgs });
+    dispatchToHost(newText);
+  };
+
   const sendPrompt = () => {
     if (isStreaming) {
       portRef.current?.postMessage({ type: "abort" });
@@ -323,52 +379,44 @@ export const FullPageApp: React.FC = () => {
     setMessages(nextMsgs);
     persist({ key, title: nextTitle, messages: nextMsgs });
 
+    const filesToSend = attachments.slice();
     setPrompt("");
     setActiveQuickPrompt(null);
     setSlashQuery(null);
-    if (inputRef.current) inputRef.current.style.height = "auto";
-    setIsStreaming(true);
-
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      if (!workRef.current) return;
-      const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      setLiveWork({ summary: `Working · ${secs}s`, steps: workRef.current.steps.slice() });
-    }, 500);
-    workRef.current = { startedAt, steps: [], timer };
-    setLiveWork({ summary: "Working · 0s", steps: [] });
-
-    const modelWithEffort = selectedModel && selectedEffort ? `${selectedModel}#${selectedEffort}` : selectedModel;
-    portRef.current.postMessage({
-      type: "send_message",
-      sessionId,
-      fork: Boolean(needsFork && sessionId),
-      model: modelWithEffort,
-      prompt: apiPrompt,
-      files: attachments.slice(),
-      autoApprove: true,
-      agent: settings.agent,
-      cwd: settings.cwd,
-    });
     setAttachments([]);
+    if (inputRef.current) inputRef.current.style.height = "auto";
+    dispatchToHost(apiPrompt, filesToSend);
   };
 
   // Compute References for Right Inspector
   const tabsMap = new Map<string, TabContext>();
   const mediaList: AttachmentItem[] = [];
   const toolSteps: WorkStep[] = [];
+  const addLinkToMap = (rawUrl: string) => {
+    const cleaned = rawUrl.replace(/[.,;:!?'"`)\]]+$/, "");
+    if (!cleaned || tabsMap.has(cleaned)) return;
+    let domain = cleaned;
+    try {
+      domain = new URL(cleaned).hostname.replace(/^www\./, "");
+    } catch {}
+    tabsMap.set(cleaned, { title: domain, url: cleaned, domain });
+  };
   for (const m of messages) {
     if (m.tabContext?.url) tabsMap.set(m.tabContext.url, m.tabContext);
     for (const et of m.extraTabs || []) if (et?.url) tabsMap.set(et.url, et);
     const urls = (m.text || "").match(/https?:\/\/[^\s)]+/g) || [];
-    for (const u of urls) if (!tabsMap.has(u)) tabsMap.set(u, { title: u, url: u, domain: u });
+    for (const u of urls) addLinkToMap(u);
     for (const att of m.attachments || []) mediaList.push(att);
-    for (const st of m.workMeta?.steps || []) toolSteps.push(st);
+    for (const st of m.workMeta?.steps || []) {
+      toolSteps.push(st);
+      if (st.url) addLinkToMap(st.url);
+      for (const u of st.urls || []) addLinkToMap(u);
+    }
   }
 
   const historyEntries = Object.entries(chatHistory)
     .map(([key, val]) => ({ key, ...val }))
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.updatedAt || 0) - (a.updatedAt || 0))
     .filter((e) => !historyQuery.trim() || (e.title || "").toLowerCase().includes(historyQuery.trim().toLowerCase()));
 
   return (
@@ -409,6 +457,7 @@ export const FullPageApp: React.FC = () => {
                 className={`history-item ${e.key === currentKey ? "active" : ""} ${openRowMenu === e.key ? "menu-open" : ""}`}
                 onClick={() => loadChat(e.key)}
               >
+                {e.pinned && <PinIcon className="pin-indicator" />}
                 <span className="history-item-title">{e.title || "Untitled chat"}</span>
                 <button
                   className="history-more"
@@ -423,6 +472,21 @@ export const FullPageApp: React.FC = () => {
                 </button>
                 {openRowMenu === e.key && (
                   <div className="row-menu" onClick={(ev) => ev.stopPropagation()}>
+                    <button
+                      className="row-menu-item"
+                      type="button"
+                      onClick={() => {
+                        setOpenRowMenu(null);
+                        const updated = {
+                          ...chatHistory,
+                          [e.key]: { ...chatHistory[e.key], pinned: !chatHistory[e.key]?.pinned },
+                        };
+                        setChatHistory(updated);
+                        chrome.storage.local.set({ chatHistory: updated });
+                      }}
+                    >
+                      {e.pinned ? "Unpin" : "Pin"}
+                    </button>
                     <button
                       className="row-menu-item"
                       type="button"
@@ -488,7 +552,10 @@ export const FullPageApp: React.FC = () => {
               messages={messages}
               liveWork={liveWork}
               streamingText={streamingText}
+              isStreaming={isStreaming}
               onPreviewImage={(src, name) => setPreviewImg({ src, name: name || "Preview" })}
+              onRegenerate={handleRegenerate}
+              onEditMessage={handleEditMessage}
             />
           )}
         </section>
@@ -709,12 +776,50 @@ export const FullPageApp: React.FC = () => {
             {toolSteps.length === 0 ? (
               <div className="empty-muted">No tool calls recorded</div>
             ) : (
-              toolSteps.map((t, i) => (
-                <div key={i} className="ref-tool-item">
-                  <span>{t.detail ? `${t.name}: ${t.detail}` : t.name}</span>
-                  <span className="empty-muted">{t.status}</span>
-                </div>
-              ))
+              toolSteps.map((t, i) => {
+                const cleanDetail =
+                  t.detail && t.detail.trim().toLowerCase() !== t.name.trim().toLowerCase() ? t.detail.trim() : "";
+                const extraUrls = (t.urls || []).filter((u) => u !== t.url);
+                return (
+                  <div key={i} className="ref-tool-item">
+                    <div className="ref-tool-head">
+                      <span className="ref-tool-name">{t.name}</span>
+                      {t.status && <span className="ref-tool-status">{t.status}</span>}
+                    </div>
+                    {t.url ? (
+                      <a
+                        className="ref-tool-link"
+                        href={t.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={t.url}
+                      >
+                        {t.url.replace(/^https?:\/\//i, "")}
+                      </a>
+                    ) : cleanDetail ? (
+                      <div className="ref-tool-detail" title={cleanDetail}>
+                        {cleanDetail}
+                      </div>
+                    ) : null}
+                    {extraUrls.length > 0 && (
+                      <div className="ref-tool-sources">
+                        {extraUrls.map((u) => {
+                          let label = u.replace(/^https?:\/\//i, "");
+                          try {
+                            const parsed = new URL(u);
+                            label = parsed.hostname.replace(/^www\./, "") + (parsed.pathname !== "/" ? parsed.pathname : "");
+                          } catch {}
+                          return (
+                            <a key={u} className="ref-tool-source-pill" href={u} target="_blank" rel="noreferrer" title={u}>
+                              {label}
+                            </a>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
         </div>

@@ -48,6 +48,8 @@ export interface WorkStep {
   name: string;
   status: string;
   detail?: string;
+  url?: string;
+  urls?: string[];
 }
 
 export interface WorkMeta {
@@ -67,6 +69,7 @@ export interface ChatMessage {
 export interface ChatEntry {
   sessionId: string | null;
   needsFork?: boolean;
+  pinned?: boolean;
   title: string;
   messages: ChatMessage[];
   totalTokens: number;
