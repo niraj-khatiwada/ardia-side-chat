@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Ardia Side Chat</title>
+    <script src="theme-init.js"></script>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Top Header -->
+      <header class="topbar">
+        <div class="session-picker-wrap">
+          <button id="sessionBtn" class="session-btn" type="button" title="Switch chat session">
+            <span id="sessionTitle" class="session-title">New chat</span>
+            <svg class="chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div id="sessionMenu" class="dropdown-menu hidden" role="menu">
+            <div class="dropdown-header">Recent OpenCode chats</div>
+            <div id="sessionList" class="dropdown-list">
+              <div class="dropdown-empty">Loading sessions...</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="newChatBtn" class="icon-btn" type="button" title="New chat">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M11 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16h9a1.5 1.5 0 0 0 1.5-1.5V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M15.2 3.8a1.4 1.4 0 0 1 2 2L10.5 12.5 8 13l.5-2.5 6.7-6.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="expandBtn" class="icon-btn" type="button" title="Open full page">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M12.5 4.5h3v3m0-3L11 9M7.5 15.5h-3v-3m0 3L9 11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="settingsBtn" class="icon-btn" type="button" title="Settings">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M8.5 3.5h3l.4 1.7a5.4 5.4 0 0 1 1.4.8l1.6-.6 1.5 2.6-1.3 1.1c.1.3.1.6.1.9s0 .6-.1.9l1.3 1.1-1.5 2.6-1.6-.6a5.4 5.4 0 0 1-1.4.8l-.4 1.7h-3l-.4-1.7a5.4 5.4 0 0 1-1.4-.8l-1.6.6-1.5-2.6 1.3-1.1A5 5 0 0 1 4.8 10c0-.3 0-.6.1-.9L3.6 8l1.5-2.6 1.6.6a5.4 5.4 0 0 1 1.4-.8l.4-1.7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <circle cx="10" cy="10" r="2.2" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Chat Canvas -->
+      <main id="chatCanvas" class="chat-canvas">
+        <div id="emptyState" class="empty-state">
+          <div class="watermark" aria-hidden="true">
+            <img src="icon.svg" alt="" style="width:48px;height:48px;opacity:0.55;" />
+          </div>
+          <div id="connectionBanner" class="connection-banner hidden"></div>
+        </div>
+        <div id="messages" class="messages"></div>
+      </main>
+
+      <!-- Floating Bottom Composer -->
+      <footer class="composer-wrap">
+        <div class="composer-card">
+          <!-- @ Mention Open Tabs Popover -->
+          <div id="mentionMenu" class="dropdown-menu mention-menu hidden" role="listbox">
+            <div class="dropdown-header">Attach open tab</div>
+            <div id="mentionList" class="dropdown-list"></div>
+          </div>
+
+          <!-- Active Tab Context Pill & Attachments -->
+          <div class="context-row">
+            <div id="tabPill" class="tab-pill hidden">
+              <img id="tabFavicon" class="tab-favicon" alt="" />
+              <div class="tab-meta">
+                <div id="tabTitle" class="tab-title"></div>
+                <div id="tabDomain" class="tab-domain"></div>
+              </div>
+              <button id="dismissTabBtn" class="pill-close" type="button" title="Exclude active tab context">×</button>
+            </div>
+            <button id="reattachTabBtn" class="reattach-pill hidden" type="button">+ Attach active tab</button>
+            <div id="quoteChip" class="quote-chip hidden">
+              <span id="quoteText" class="quote-text"></span>
+              <button id="dismissQuoteBtn" class="pill-close" type="button" title="Remove selected text">×</button>
+            </div>
+            <div id="mentionedTabs" class="attachment-chips"></div>
+            <div id="attachmentChips" class="attachment-chips"></div>
+          </div>
+
+          <!-- Prompt Input -->
+          <textarea
+            id="promptInput"
+            class="prompt-input"
+            rows="1"
+            placeholder="Give Ardia a task or ask anything, @ for tabs..."
+            autocomplete="off"
+          ></textarea>
+
+          <!-- Bottom Controls: Left = Attachment only, Right = Model + Send -->
+          <div class="composer-toolbar">
+            <div class="toolbar-left">
+              <input id="fileInput" type="file" multiple class="hidden" />
+              <button id="attachBtn" class="circle-btn" type="button" title="Attach file">
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="toolbar-right">
+              <div class="model-picker-wrap">
+                <button id="modelBtn" class="model-btn" type="button" title="Select OpenCode model">
+                  <svg class="model-icon" viewBox="0 0 64 64" stroke-width="3.5" stroke="currentColor" fill="none" aria-hidden="true">
+                    <circle cx="34.52" cy="11.43" r="5.82"></circle>
+                    <circle cx="53.63" cy="31.6" r="5.82"></circle>
+                    <circle cx="34.52" cy="50.57" r="5.82"></circle>
+                    <circle cx="15.16" cy="42.03" r="5.82"></circle>
+                    <circle cx="15.16" cy="19.27" r="5.82"></circle>
+                    <circle cx="34.51" cy="29.27" r="4.7"></circle>
+                    <line x1="20.17" y1="16.3" x2="28.9" y2="12.93"></line>
+                    <line x1="38.6" y1="15.59" x2="49.48" y2="27.52"></line>
+                    <line x1="50.07" y1="36.2" x2="38.67" y2="46.49"></line>
+                    <line x1="18.36" y1="24.13" x2="30.91" y2="46.01"></line>
+                    <line x1="20.31" y1="44.74" x2="28.7" y2="48.63"></line>
+                    <line x1="17.34" y1="36.63" x2="31.37" y2="16.32"></line>
+                    <line x1="20.52" y1="21.55" x2="30.34" y2="27.1"></line>
+                    <line x1="39.22" y1="29.8" x2="47.81" y2="30.45"></line>
+                    <line x1="34.51" y1="33.98" x2="34.52" y2="44.74"></line>
+                  </svg>
+                  <span id="modelLabel" class="model-label">Loading...</span>
+                  <svg class="chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                <div id="modelMenu" class="dropdown-menu dropdown-up hidden" role="menu">
+                  <div class="dropdown-search-wrap">
+                    <input
+                      id="modelSearch"
+                      class="dropdown-search"
+                      type="text"
+                      placeholder="Search models..."
+                      autocomplete="off"
+                    />
+                  </div>
+                  <div id="modelList" class="dropdown-list">
+                    <div class="dropdown-empty">Loading models...</div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="effortPickerWrap" class="effort-picker-wrap hidden">
+                <button id="effortBtn" class="effort-btn" type="button" title="Reasoning effort">
+                  <svg class="effort-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M10 4.5a2.6 2.6 0 0 0-4.9 1A2.7 2.7 0 0 0 3.5 8c0 .8.3 1.5.9 2a2.7 2.7 0 0 0 .5 4.4 2.5 2.5 0 0 0 4.6 1.1M10 4.5a2.6 2.6 0 0 1 4.9 1A2.7 2.7 0 0 1 16.5 8c0 .8-.3 1.5-.9 2a2.7 2.7 0 0 1-.5 4.4 2.5 2.5 0 0 1-4.6 1.1M10 4.5v11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span id="effortLabel">Auto</span>
+                </button>
+                <div id="effortMenu" class="dropdown-menu dropdown-up effort-menu hidden" role="menu">
+                  <div id="effortList" class="dropdown-list"></div>
+                </div>
+              </div>
+
+              <div id="contextPickerWrap" class="context-picker-wrap">
+                <button id="contextUsage" class="context-ring-wrap" type="button" title="Context usage">
+                  <svg class="context-ring" viewBox="0 0 20 20" aria-hidden="true">
+                    <circle class="context-ring-bg" cx="10" cy="10" r="7" />
+                    <circle id="contextRingFill" class="context-ring-fill" cx="10" cy="10" r="7" />
+                  </svg>
+                </button>
+                <div id="contextMenu" class="dropdown-menu dropdown-up context-menu hidden" role="dialog">
+                  <div class="context-pop-title">Context Window</div>
+                  <div id="contextPopTokens" class="context-pop-value">0 / 200,000 tokens</div>
+                  <div id="contextPopPct" class="context-pop-sub">0% of context window used</div>
+                </div>
+              </div>
+
+              <button id="sendBtn" class="send-btn" type="button" title="Send message" disabled>
+                <svg id="sendIcon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 15V5.5m0 0L6 9.5m4-4 4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <svg id="stopIcon" class="hidden" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+      <!-- Settings Overlay -->
+      <div id="settingsModal" class="settings-overlay hidden" role="dialog" aria-modal="true" aria-label="Settings">
+        <div class="settings-sheet">
+          <div class="settings-header">
+            <span class="settings-title">Settings</span>
+            <div class="settings-header-right">
+              <div class="setting-status-row" id="statusPills">
+                <span class="status-pill" id="statusOpencode">OpenCode</span>
+                <span class="status-pill" id="statusArdia">Ardia CLI</span>
+              </div>
+              <button id="closeSettingsBtn" class="icon-btn" type="button" title="Close settings">
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M5.5 5.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-body">
+            <label class="setting-field">
+              <span class="setting-label">Theme</span>
+              <select id="settingTheme" class="setting-input setting-select">
+                <option value="system">System (Default)</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </label>
+
+            <label class="setting-field">
+              <span class="setting-label">Default model</span>
+              <select id="settingDefaultModel" class="setting-input setting-select"></select>
+            </label>
+
+            <label class="setting-field">
+              <span class="setting-label">OpenCode agent (optional)</span>
+              <input id="settingAgent" class="setting-input" type="text" placeholder="Leave blank for default" />
+            </label>
+
+            <label class="setting-field">
+              <span class="setting-label">Working directory</span>
+              <input id="settingCwd" class="setting-input" type="text" placeholder="~/ardia-side-chat" />
+            </label>
+
+            <label class="setting-toggle">
+              <span>
+                <span class="setting-label">Auto-approve tools (--auto)</span>
+                <span class="setting-hint">Allow OpenCode to run ardia browse without interactive prompts</span>
+              </span>
+              <input id="settingAutoApprove" type="checkbox" />
+            </label>
+
+            <label class="setting-toggle">
+              <span>
+                <span class="setting-label">Attach active tab by default</span>
+                <span class="setting-hint">Include current page title & URL with new chats</span>
+              </span>
+              <input id="settingIncludeTab" type="checkbox" />
+            </label>
+
+            <label class="setting-toggle">
+              <span>
+                <span class="setting-label">Notify when done in background</span>
+                <span class="setting-hint">Send a macOS notification if the chat isn't focused</span>
+              </span>
+              <input id="settingNotifyDone" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="settings-footer">
+            <button id="saveSettingsBtn" class="primary-btn" type="button">Save settings</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

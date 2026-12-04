@@ -1,0 +1,376 @@
+#!/usr/bin/env node
+import { spawn, execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const HOME = os.homedir();
+const OPENCODE_BIN = process.env.OPENCODE_BIN || path.join(HOME, ".opencode", "bin", "opencode");
+const DEFAULT_WORKSPACE_DIR = path.join(HOME, "ardia-side-chat");
+const DEFAULT_AGENTS_MD = `# Ardia Side Chat Agent Instructions
+
+You are running inside the **Ardia Side Chat** browser side panel.
+When the user asks you to inspect, read, click, navigate, or interact with their open browser tabs, use the \`ardia browse\` CLI (if \`ardia\` is installed in PATH).
+Keep responses concise, structured, and easy to read in a narrow side panel.
+`;
+
+function ensureWorkspaceDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true });
+  const agentsPath = path.join(dirPath, "AGENTS.md");
+  if (!fs.existsSync(agentsPath)) {
+    fs.writeFileSync(agentsPath, DEFAULT_AGENTS_MD, "utf8");
+  }
+  return dirPath;
+}
+
+const WORKSPACE_DIR = ensureWorkspaceDir(DEFAULT_WORKSPACE_DIR);
+const UPLOAD_DIR = path.join(os.tmpdir(), "ardia-side-chat-uploads");
+
+// Ensure opencode & ardia (~/.local/bin) are always on PATH when launched by Ardia
+const EXTRA_PATHS = [
+  path.join(HOME, ".opencode", "bin"),
+  path.join(HOME, ".local", "bin"),
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+];
+const CHILD_ENV = {
+  ...process.env,
+  PATH: [...EXTRA_PATHS, process.env.PATH || "/usr/bin:/bin"].join(":"),
+};
+
+let activeChild = null;
+
+function sendMessage(obj) {
+  const json = JSON.stringify(obj);
+  const buf = Buffer.from(json, "utf8");
+  // Chrome Native Messaging limit is 1MB; guard against oversized payloads
+  if (buf.length > 950_000) {
+    const truncated = JSON.stringify({
+      type: "error",
+      message: "Response chunk exceeded Native Messaging 1MB limit and was truncated.",
+    });
+    const tBuf = Buffer.from(truncated, "utf8");
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(tBuf.length, 0);
+    process.stdout.write(Buffer.concat([header, tBuf]));
+    return;
+  }
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(buf.length, 0);
+  process.stdout.write(Buffer.concat([header, buf]));
+}
+
+function runCommandCapture(bin, args) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { env: CHILD_ENV, cwd: WORKSPACE_DIR, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(stderr?.trim() || err.message));
+      } else {
+        resolve(stdout);
+      }
+    });
+  });
+}
+
+async function handlePing() {
+  let ardiaAvailable = false;
+  try {
+    await runCommandCapture("which", ["ardia"]);
+    ardiaAvailable = true;
+  } catch {
+    ardiaAvailable = false;
+  }
+  sendMessage({
+    type: "pong",
+    opencodeAvailable: fs.existsSync(OPENCODE_BIN),
+    ardiaAvailable,
+  });
+}
+
+async function handleListModels() {
+  try {
+    const raw = await runCommandCapture(OPENCODE_BIN, ["api", "model.list"]);
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed?.data) ? parsed.data : Array.isArray(parsed) ? parsed : [];
+    const models = list
+      .map((m) => {
+        const provider = m.providerID || m.provider || "";
+        const id = provider ? `${provider}/${m.id}` : m.id;
+        const variants = Array.isArray(m.variants)
+          ? m.variants.map((v) => (typeof v === "string" ? v : v?.id)).filter(Boolean)
+          : [];
+        const contextLimit = m.limit?.context || m.contextLength || m.context_length || 200000;
+        return { id, name: m.name || "", provider, variants, contextLimit };
+      })
+      .filter((m) => m.id);
+    if (models.length > 0) {
+      sendMessage({ type: "models", models });
+      return;
+    }
+  } catch {
+    // Fallback to plain `opencode models`
+  }
+
+  try {
+    const out = await runCommandCapture(OPENCODE_BIN, ["models"]);
+    const models = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && l.includes("/"))
+      .map((id) => ({ id, name: "", provider: id.split("/")[0], variants: [] }));
+    sendMessage({ type: "models", models });
+  } catch (err) {
+    sendMessage({ type: "error", message: `Failed to list models: ${err.message}` });
+  }
+}
+
+async function handleListSessions() {
+  try {
+    const out = await runCommandCapture(OPENCODE_BIN, ["session", "list", "--format", "json", "--max-count", "25"]);
+    let sessions = [];
+    try {
+      const parsed = JSON.parse(out);
+      if (Array.isArray(parsed)) {
+        sessions = parsed.map((s) => ({
+          id: s.id || s.sessionID || s.session_id,
+          title: s.title || s.summary || "Untitled chat",
+          updatedAt: s.updatedAt || s.time?.updated || s.updated || null,
+        })).filter((s) => s.id);
+      }
+    } catch {
+      sessions = [];
+    }
+    sendMessage({ type: "sessions", sessions });
+  } catch (err) {
+    sendMessage({ type: "sessions", sessions: [], warning: err.message });
+  }
+}
+
+function writeAttachments(files) {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  const paths = [];
+  for (const f of files) {
+    if (!f?.name || !f?.dataBase64) continue;
+    const safeName = `${Date.now()}-${path.basename(f.name).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+    const fullPath = path.join(UPLOAD_DIR, safeName);
+    fs.writeFileSync(fullPath, Buffer.from(f.dataBase64, "base64"));
+    paths.push(fullPath);
+  }
+  return paths;
+}
+
+function handleAbort() {
+  if (activeChild) {
+    try {
+      activeChild.kill("SIGTERM");
+    } catch {}
+    activeChild = null;
+  }
+  sendMessage({ type: "aborted" });
+}
+
+function handleSendMessage(msg) {
+  if (activeChild) {
+    try {
+      activeChild.kill("SIGTERM");
+    } catch {}
+    activeChild = null;
+  }
+
+  const { sessionId, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, agent, cwd } = msg;
+  if (!prompt || !String(prompt).trim()) {
+    sendMessage({ type: "error", message: "Empty prompt." });
+    return;
+  }
+
+  let contextLines = [];
+  if (tabContext && (tabContext.title || tabContext.url)) {
+    contextLines.push(`[Active Ardia Tab: "${tabContext.title || ""}" (${tabContext.url || ""})]`);
+  }
+  if (selectedQuote && String(selectedQuote).trim()) {
+    contextLines.push(`[Selected Text from Page:\n"""\n${String(selectedQuote).trim()}\n"""]`);
+  }
+  if (Array.isArray(extraTabs) && extraTabs.length > 0) {
+    for (const t of extraTabs) {
+      if (t?.url) contextLines.push(`[Referenced Tab: "${t.title || ""}" (${t.url})]`);
+    }
+  }
+  let finalPrompt = String(prompt).trim();
+  if (contextLines.length > 0) {
+    finalPrompt = `${contextLines.join("\n")}\n\n${finalPrompt}`;
+  }
+
+  const filePaths = writeAttachments(files);
+  const args = ["run", "--format", "json", "--thinking"];
+  if (autoApprove) args.push("--auto");
+  if (agent && String(agent).trim()) args.push("--agent", String(agent).trim());
+  if (sessionId) args.push("--session", String(sessionId));
+  if (model) args.push("--model", String(model));
+  for (const fp of filePaths) {
+    args.push("--file", fp);
+  }
+  args.push(finalPrompt);
+
+  let runCwd = WORKSPACE_DIR;
+  if (cwd && String(cwd).trim()) {
+    const expanded = String(cwd).trim().replace(/^~(?=\/|$)/, HOME);
+    try {
+      fs.mkdirSync(expanded, { recursive: true });
+      runCwd = expanded;
+    } catch {
+      runCwd = WORKSPACE_DIR;
+    }
+  }
+
+  const child = spawn(OPENCODE_BIN, args, {
+    env: CHILD_ENV,
+    cwd: runCwd,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  activeChild = child;
+
+  let detectedSessionId = sessionId || null;
+  let lineBuffer = "";
+  let stderrBuffer = "";
+  let emittedAnyText = false;
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    lineBuffer += chunk;
+    const lines = lineBuffer.split(/\r?\n/);
+    lineBuffer = lines.pop() ?? "";
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        // Non-JSON stdout fallback
+        emittedAnyText = true;
+        sendMessage({ type: "delta", text: line + "\n" });
+        continue;
+      }
+
+      const sid = ev.sessionID || ev.sessionId || ev.session_id || ev.part?.sessionID;
+      if (sid && sid !== detectedSessionId) {
+        detectedSessionId = sid;
+        sendMessage({ type: "session", sessionId: detectedSessionId });
+      }
+
+      // Normalize OpenCode JSON event shapes
+      if (ev.type === "text" || ev.type === "text_delta" || ev.part?.type === "text") {
+        const text = ev.part?.text ?? ev.delta ?? ev.text ?? "";
+        if (text) {
+          emittedAnyText = true;
+          sendMessage({ type: "delta", text });
+        }
+      } else if (ev.type === "reasoning" || ev.type === "thinking" || ev.part?.type === "reasoning") {
+        const text = ev.part?.text ?? ev.delta ?? ev.text ?? "";
+        if (text && text.trim()) {
+          sendMessage({ type: "thinking", text: text.trim().slice(0, 240) });
+        }
+      } else if (ev.type === "tool_use" || ev.type === "tool" || ev.part?.type === "tool") {
+        const toolName = ev.part?.tool || ev.tool || ev.name || "tool";
+        const status = ev.part?.state?.status || ev.status || "running";
+        const inp = ev.part?.state?.input || ev.input || {};
+        const detail =
+          ev.part?.state?.title ||
+          inp.command ||
+          inp.filePath ||
+          inp.path ||
+          inp.url ||
+          inp.query ||
+          inp.name ||
+          inp.pattern ||
+          "";
+        sendMessage({
+          type: "tool",
+          name: toolName,
+          status,
+          detail: typeof detail === "string" ? detail.trim().slice(0, 140) : "",
+        });
+      } else if (ev.type === "step_finish" || ev.type === "usage" || ev.part?.type === "step-finish" || ev.part?.tokens || ev.tokens) {
+        const t = ev.part?.tokens || ev.tokens || ev.usage || null;
+        if (t) {
+          const total =
+            (t.input || t.inputTokens || 0) +
+            (t.output || t.outputTokens || 0) +
+            (t.reasoning || 0) +
+            (t.cache?.read || 0);
+          if (total > 0) {
+            sendMessage({ type: "usage", totalTokens: total, raw: t });
+          }
+        }
+      } else if (ev.type === "error") {
+        const errMsg = ev.error?.message || ev.message || JSON.stringify(ev.error || ev);
+        sendMessage({ type: "error", message: errMsg });
+      }
+    }
+  });
+
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderrBuffer += chunk;
+  });
+
+  child.on("error", (err) => {
+    if (activeChild === child) activeChild = null;
+    sendMessage({ type: "error", message: `Failed to spawn opencode: ${err.message}` });
+  });
+
+  child.on("close", (code) => {
+    if (activeChild === child) activeChild = null;
+    if (code !== 0 && !emittedAnyText && stderrBuffer.trim()) {
+      sendMessage({ type: "error", message: stderrBuffer.trim() });
+    }
+    sendMessage({ type: "done", sessionId: detectedSessionId, exitCode: code ?? 0 });
+  });
+}
+
+// Chrome Native Messaging stdin frame reader
+let inputBuffer = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  inputBuffer = Buffer.concat([inputBuffer, chunk]);
+  while (inputBuffer.length >= 4) {
+    const msgLen = inputBuffer.readUInt32LE(0);
+    if (inputBuffer.length < 4 + msgLen) break;
+    const msgBytes = inputBuffer.subarray(4, 4 + msgLen);
+    inputBuffer = inputBuffer.subarray(4 + msgLen);
+
+    let msg;
+    try {
+      msg = JSON.parse(msgBytes.toString("utf8"));
+    } catch (err) {
+      sendMessage({ type: "error", message: `Invalid JSON: ${err.message}` });
+      continue;
+    }
+
+    switch (msg.type) {
+      case "ping":
+        handlePing();
+        break;
+      case "list_models":
+        handleListModels();
+        break;
+      case "list_sessions":
+        handleListSessions();
+        break;
+      case "send_message":
+        handleSendMessage(msg);
+        break;
+      case "abort":
+        handleAbort();
+        break;
+      default:
+        sendMessage({ type: "error", message: `Unknown action: ${msg.type}` });
+    }
+  }
+});
+
+process.stdin.on("end", () => {
+  handleAbort();
+  process.exit(0);
+});
