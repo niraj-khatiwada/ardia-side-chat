@@ -1,19 +1,21 @@
 {
   "manifest_version": 3,
-  "name": "Ardia Side Chat",
-  "version": "0.1.0",
+  "name": "Ardia Chat",
+  "version": "0.2.0",
   "description": "Aside-style AI side panel for Ardia browser powered by OpenCode.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAskAYzOVrE3Rt8F6nEeASP8Jh0boCoe73ANm31g+QWCsWKBM0A524ZbuP3lzsMIva/bg5Qlgsnsq9aC5HMXf6TgSzFcLlsdKK/8G++7YOGihueQG5lnpyAyq/aKizcMSNDn1JwxyGbfxXYTzalRRQL+G3G8JUGsTX4opUBKEsmDe9tGrQkTrzusa5TlGYY5LcUaOYxKa/+eekuB9E/si16zqmKCGPSYJd66BmW78+l8iWolBhS6cMol0TIq2kW0sosXzkvh5xmXK72i88VTMJvfMn+jwsHWaA8t1aqTbb6dwMNwKPLRYOnQBTDmls69NnucUXBkFhoxqf5ZuPy1leqQIDAQAB",
-  "permissions": ["sidePanel", "tabs", "nativeMessaging", "storage", "unlimitedStorage", "notifications"],
+  "permissions": ["sidePanel", "tabs", "activeTab", "nativeMessaging", "storage", "unlimitedStorage", "notifications"],
+  "host_permissions": ["<all_urls>"],
   "icons": {
     "128": "icon.png"
   },
   "action": {
-    "default_title": "Ardia Side Chat",
+    "default_title": "Ardia Chat",
     "default_icon": "icon.png"
   },
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "side_panel": {
     "default_path": "sidepanel.html"

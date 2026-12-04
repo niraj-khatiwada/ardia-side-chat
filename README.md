@@ -1,45 +1,56 @@
-# Ardia Side Chat
+# Ardia Chat
 
-An Aside-inspired AI side panel Chrome extension for the **Ardia** browser, powered by **OpenCode** via a zero-port Chrome Native Messaging Host and `ardia browse`.
+An Aside-inspired AI side panel Chrome extension for the **Ardia** browser, built with **React + TypeScript + Vite** and powered by **OpenCode** via a zero-port Chrome Native Messaging Host and `ardia browse`.
 
 ## Features
 
-- **Native Side Panel (`chrome.sidePanel`):** Persistent right-hand chat drawer with System / Light / Dark themes and frosted glass styling.
-- **OpenCode Native Messaging Host:** Spawns `opencode run --format json --thinking` directly with no open localhost ports, syncing sessions with OpenCode Desktop/TUI.
-- **Dynamic Model & Effort Picker:** Searchable model list powered by `opencode api model.list`, with a dedicated reasoning-effort picker (`Auto`, `Low`, `Medium`, `High`, `Max`, etc.) dynamically matched to each model's supported variants.
-- **Live Tab Context & `@` Mentions:** Automatically attaches the active tab (favicon, title, URL), supports `@` mentioning any open tab, and includes a floating **Ask** button when highlighting text on any webpage.
-- **Collapsible Activity Summary:** Live `"Working · Xs"` timer that collapses tool calls, commands, and thinking steps into `"Worked for Xs · N steps ▸"`.
-- **Context Window Meter:** Circular progress ring showing exact `used / total tokens` from OpenCode's `step_finish` events and model context limits.
-- **Full-Page Workspace (`⤢`):** 3-column desktop view with searchable chat history (rename/delete), wide chat canvas, and a References inspector (Tabs & Links, Media & Files, Tool Activity).
-- **Clipboard & Attachments:** Paste screenshots (`Cmd+V`) or attach files up to 10MB, plus background macOS completion notifications.
+- **Native Side Panel (`chrome.sidePanel`):** Persistent right-hand chat drawer with System / Light / Dark themes, frosted glass styling, and a unified `#4285f4` design system.
+- **OpenCode Native Messaging Host:** Spawns `opencode run --format json` directly with no open localhost ports, syncing persistent sessions with OpenCode Desktop/TUI.
+- **Dynamic Model & Effort Picker:** Searchable model list powered by `opencode api model.list`, with dedicated per-model reasoning effort controls and separate **Default Model (Chat)** vs. **Default Model (Text Selection UI)** settings.
+- **Screen Capture & Annotations:** Freeze the active tab, drag to select any region (8 resize handles), annotate with Pen (`P`), Arrow (`A`), Line (`L`), Rect (`R`), Circle (`C`), 4 colors, Undo (`Cmd+Z`), and attach directly to chat (`capture-1`, `capture-2`, ...) with click-to-preview full-viewport lightbox.
+- **Text Selection Quick Prompt UI:** Highlight text on any webpage for a compact floating icon → ephemeral multi-turn inline mini-chat with **Add to chat**, customizable Quick Prompts, and **Continue in Ardia Chat** persistent handoff.
+- **`/` Slash Quick Prompts & `@` Tab Mentions:** Type `/` in an empty composer to trigger drag-reorderable Quick Prompts, or `@` to attach any open Ardia tab as context.
+- **Collapsible Activity & Context Meter:** Live `"Working · Xs"` timer collapsing into `"Worked for Xs · N steps ▸"` with readable tool commands/thinking, plus a circular context window meter (`used / total tokens`).
+- **Full-Page Workspace (`⤢`):** 3-column desktop view with searchable chat history (rename/delete + Delete All Conversations), wide chat canvas, and a References inspector (Tabs & Links, Media & Files, Tool Activity).
 
 ## Setup (macOS)
 
 1. **Enable Ardia CLI** *(optional, for tab control)*:
    - In Ardia: **Settings → Plugins → Command Line** → Enable.
-2. **Install the Native Messaging Host:**
+2. **Install dependencies & build the extension:**
+   ```bash
+   npm install
+   npm run build
+   ```
+3. **Install the Native Messaging Host:**
    ```bash
    sh host/install.sh
    ```
-3. **Load the Extension in Ardia:**
+4. **Load the Extension in Ardia:**
    - Open `chrome://extensions`
    - Enable **Developer mode**
-   - Click **Load unpacked** and select this folder
-   - Click the **Ardia Side Chat** icon (or set a shortcut in Ardia Settings)
+   - Click **Load unpacked** and select **`dist/`**
+   - Click the **Ardia Chat** icon (or set a shortcut in Ardia Settings)
 
 ## Project Structure
 
 ```text
 ardia-side-chat/
-├── manifest.json          # MV3 manifest (sidePanel, nativeMessaging, content_scripts)
-├── background.js          # Side panel behavior, full-page launcher, selection bridge
-├── content.js             # Shadow DOM floating "Ask" button on text selection
-├── sidepanel.html/css/js  # Aside-inspired side panel UI
-├── fullpage.html/css/js   # 3-column full-page workspace & references inspector
-├── theme-init.js          # Synchronous theme loader to prevent flash
-├── AGENTS.md              # Default OpenCode instructions for ardia browse
-└── host/
-    ├── opencode-host.mjs  # Chrome Native Messaging host (Node.js)
-    ├── opencode-host.sh   # Stable Node launcher wrapper
-    └── install.sh         # Registers host manifest for Chromium & Chrome
+├── public/
+│   ├── manifest.json            # MV3 manifest (sidePanel, nativeMessaging, <all_urls>)
+│   ├── icon.svg / icon.png      # Brand icon assets
+│   └── theme-init.js            # Synchronous theme loader
+├── src/
+│   ├── shared/                  # Types, constants, markdown renderer, smooth streamer, design-system.css
+│   ├── components/              # Shared React UI (SettingsModal, ModelEffortPicker, ChatMessages, ImageLightbox, Icons)
+│   ├── sidepanel/               # SidePanel React entry
+│   ├── fullpage/                # Full-Page 3-column workspace React entry
+│   ├── background/              # MV3 service worker (capture, lightbox, inline OpenCode runner, handoff)
+│   └── content/                 # Shadow DOM text-selection popover, capture overlay, image lightbox
+├── host/
+│   ├── opencode-host.mjs        # Chrome Native Messaging host (Node.js)
+│   ├── opencode-host.sh         # Stable Node launcher wrapper
+│   └── install.sh               # Registers host manifest for Chromium & Chrome
+├── vite.config.ts               # Main extension build -> dist/
+└── vite.content.config.ts       # Self-contained IIFE content.js build -> dist/content.js
 ```

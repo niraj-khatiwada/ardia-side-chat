@@ -178,7 +178,7 @@ function handleSendMessage(msg) {
     activeChild = null;
   }
 
-  const { sessionId, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, agent, cwd } = msg;
+  const { sessionId, fork, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, archived, agent, cwd } = msg;
   if (!prompt || !String(prompt).trim()) {
     sendMessage({ type: "error", message: "Empty prompt." });
     return;
@@ -202,10 +202,13 @@ function handleSendMessage(msg) {
   }
 
   const filePaths = writeAttachments(files);
-  const args = ["run", "--format", "json", "--thinking"];
+  const args = ["run", "--format", "json"];
+  if (!archived) args.push("--thinking");
+  if (archived) args.push("--archived");
   if (autoApprove) args.push("--auto");
   if (agent && String(agent).trim()) args.push("--agent", String(agent).trim());
   if (sessionId) args.push("--session", String(sessionId));
+  if (fork && sessionId) args.push("--fork");
   if (model) args.push("--model", String(model));
   for (const fp of filePaths) {
     args.push("--file", fp);

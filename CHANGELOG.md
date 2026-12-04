@@ -1,11 +1,28 @@
 # Changelog
 
+## [0.2.0] - 2026-12-04
+
+### Added
+- **React + TypeScript + Vite Architecture:** Migrated the extension to React 19, TypeScript, and Vite (`dist/` output with IIFE content bundle) with shared components (`SettingsModal`, `ModelEffortPicker`, `ChatMessages`, `ImageLightbox`) so SidePanel and Full-Page stay 100% in sync.
+- **Screen Capture & Annotations:** Iris-inspired region capture overlay (`captureOverlay.ts`) triggered from the side panel composer (toggleable brand-blue button): drag to select with 8 resize handles, annotate with **Pen (`P`)**, **Arrow (`A`)**, **Line (`L`)**, **Rect (`R`)**, **Circle (`C`)**, 4 colors, **Undo (`Cmd+Z`)**, and attach directly as `capture-1`, `capture-2`, etc.
+- **Full-Viewport Image Lightbox:** Clicking any captured, pasted, or attached image in the composer, chat bubbles, or Full-Page Media panel opens a full-viewport frosted lightbox overlay over the active webpage (with automatic in-panel fallback).
+- **Text Selection Quick Prompt UI:** Highlighting text on any webpage shows a compact floating icon at the end of the selection that expands smoothly on hover into an inline multi-turn ephemeral mini-chat (`--archived`), with **Add to chat**, custom Quick Prompts, inline prompt input, and a **Continue in Ardia Chat** button that promotes the conversation into a persistent chat (`--fork`).
+- **`/` Slash Quick Prompts:** Typing `/` in an empty composer (SidePanel or Full-Page) opens a keyboard-navigable (`↑`/`↓`/`Enter`/`Esc`) Quick Prompt picker with a dedicated `/<Title>` row and optional follow-up instructions.
+- **Per-Surface Default Model & Effort Settings:** Separate **Default Model (Chat)** and **Default Model (Text Selection UI)** settings with custom searchable model dropdowns and inline per-model Effort selectors.
+- **Quick Prompts Manager:** Add, Edit, Delete, and drag-to-reorder (`⋮⋮`) Quick Prompts in **Settings → AI & Prompts**, plus a **Text Selection Quick Prompt UI** toggle under **Settings → General**.
+- **Full-Page Danger Action & Error Toasts:** Added a full-width **Delete All Conversations** button in Full-Page **Settings → General**, plus auto-dismissing error toasts for capture/upload warnings.
+
+### Changed
+- **Renamed to Ardia Chat** with the new geometric blue brand icon (`icon.svg` / transparent `icon.png`).
+- **Unified Design System (`design-system.css`):** Standardized primary brand color (`#4285f4`) across user bubbles, Send buttons, checkboxes, active tabs, and flowing brand-gradient loading glow; added fast smooth text-reveal streaming (`stream.ts`) with a single pulsing blue dot indicator; refined borderless assistant replies and consistent Title Case across Settings.
+- **Always-On Auto-Approve:** Removed the unused `--auto` toggle and kept tool execution enabled cleanly for headless `ardia browse` workflows.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
 - **Core Side Panel & Native Messaging:** Chrome MV3 `chrome.sidePanel` UI connected to OpenCode via `com.ardia.opencode_host` (`opencode run --format json --thinking`).
 - **Dynamic Models & Effort:** Searchable model selector via `opencode api model.list` with a dedicated per-model reasoning effort picker.
-- **Tab Context & Selection:** Live active-tab context pill, `@` mentions for open tabs, and a Shadow DOM floating **Ask** button on webpage text selection.
+- **Tab Context & Selection:** Live active-tab context pill, `@` mentions for open tabs, and floating text-selection button.
 - **Activity & Context Meter:** Collapsible `"Worked for Xs · N steps ▸"` activity drawer showing readable commands/thinking, plus a circular context window meter with click popup.
 - **Full-Page Workspace:** 3-column full-page view (`fullpage.html`) with searchable chat history, rename/delete (`⋯`), Settings modal, and a References inspector (Tabs & Links, Media & Files, Tool Activity).
 - **Rich UX:** Markdown rendering with icon copy buttons, clipboard image paste (`Cmd+V`), unlimited chat storage with 10MB attachment cap, System/Light/Dark themes with frosted glass styling, and background completion notifications.
