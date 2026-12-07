@@ -1,3 +1,5 @@
+import { DEFAULT_SHORTCUTS } from "./shortcuts";
+import { normalizeBlockedWebsites } from "./siteBlock";
 import type { AppSettings, QuickPrompt, ThemeMode } from "./types";
 
 export const HOST_NAME = "com.ardia.opencode_host";
@@ -14,7 +16,23 @@ export const DEFAULT_SETTINGS: AppSettings = {
   includeTabByDefault: true,
   textSelectionPopup: true,
   notifyWhenDone: true,
+  autoCloseBrowseTabs: true,
+  isolateChatPerTab: true,
+  shortcuts: { ...DEFAULT_SHORTCUTS },
+  blockedWebsites: [],
 };
+
+export function mergeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    ...(raw || {}),
+    shortcuts: {
+      ...DEFAULT_SHORTCUTS,
+      ...(raw?.shortcuts || {}),
+    },
+    blockedWebsites: normalizeBlockedWebsites(raw?.blockedWebsites),
+  };
+}
 
 export const DEFAULT_QUICK_PROMPTS: QuickPrompt[] = [
   { id: "summarize", label: "Summarize", prompt: "Summarize this concisely in a few bullet points." },

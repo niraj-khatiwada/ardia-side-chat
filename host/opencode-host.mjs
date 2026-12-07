@@ -3,15 +3,21 @@ import { spawn, execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { findBlockedTokenInText, findMatchingBlockRule, normalizeBlockedWebsites } from "./site-block.mjs";
 
 const HOME = os.homedir();
+const HOST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const OPENCODE_BIN = process.env.OPENCODE_BIN || path.join(HOME, ".opencode", "bin", "opencode");
 const DEFAULT_WORKSPACE_DIR = path.join(HOME, "ardia-side-chat");
 const DEFAULT_AGENTS_MD = `# Ardia Side Chat Agent Instructions
 
 You are running inside the **Ardia Side Chat** browser side panel.
-When the user asks you to inspect, read, click, navigate, or interact with their open browser tabs, use the \`ardia browse\` CLI (if \`ardia\` is installed in PATH).
-Keep responses concise, structured, and easy to read in a narrow side panel.
+- When reading public web pages, prefer \`webfetch\` or \`ardia browse read <url> --fast\` (which avoid opening browser tabs).
+- When reading links from the user's current page (especially logged-in consoles or docs), do **NOT** click \`target="_blank"\` links on the user's tab with \`ardia browse click\` (that spawns foreground tabs and steals focus). Instead, inspect link URLs with \`ardia browse links\` or \`ardia browse snapshot\` and read them with \`ardia browse read-urls <url...>\` (same-site, uses logins, zero new tabs) or \`ardia browse read <url...>\` (auto-closing background tabs).
+- Never steal focus from the user's active tab: do not pass \`--show\` to \`ardia browse tab\` and do not pass \`--activate\` to \`ardia tabs open\` unless the user explicitly asks to switch tabs.
+- Background tabs opened by \`ardia browse\` are automatically closed when your response completes. If the user explicitly asks you to open a page for them to view and keep open, use \`ardia tabs open <url>\`.
+- Keep responses concise, structured, and easy to read in a narrow side panel.
 `;
 
 function ensureWorkspaceDir(dirPath) {
@@ -26,8 +32,42 @@ function ensureWorkspaceDir(dirPath) {
 const WORKSPACE_DIR = ensureWorkspaceDir(DEFAULT_WORKSPACE_DIR);
 const UPLOAD_DIR = path.join(os.tmpdir(), "ardia-side-chat-uploads");
 
-// Ensure opencode & ardia (~/.local/bin) are always on PATH when launched by Ardia
+function findRealArdiaBin() {
+  const candidates = [
+    path.join(HOME, ".local", "bin", "ardia"),
+    "/opt/homebrew/bin/ardia",
+    "/usr/local/bin/ardia",
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {}
+  }
+  return "ardia";
+}
+
+function ensureArdiaGuardBin() {
+  const guardSrc = path.join(HOST_DIR, "ardia-guard.mjs");
+  const binDir = path.join(HOST_DIR, "bin");
+  const shimPath = path.join(binDir, "ardia");
+  if (!fs.existsSync(guardSrc)) return null;
+  try {
+    fs.mkdirSync(binDir, { recursive: true });
+    const script = `#!/bin/sh\nexec "${process.execPath}" "${guardSrc}" "$@"\n`;
+    fs.writeFileSync(shimPath, script, { encoding: "utf8", mode: 0o755 });
+    fs.chmodSync(shimPath, 0o755);
+    return binDir;
+  } catch {
+    return null;
+  }
+}
+
+const GUARD_BIN_DIR = ensureArdiaGuardBin();
+const REAL_ARDIA_BIN = findRealArdiaBin();
+
+// Ensure guarded ardia shim + opencode + real ardia (~/.local/bin) are on PATH when launched by Ardia
 const EXTRA_PATHS = [
+  ...(GUARD_BIN_DIR ? [GUARD_BIN_DIR] : []),
   path.join(HOME, ".opencode", "bin"),
   path.join(HOME, ".local", "bin"),
   "/opt/homebrew/bin",
@@ -35,10 +75,30 @@ const EXTRA_PATHS = [
 ];
 const CHILD_ENV = {
   ...process.env,
+  ARDIA_REAL_BIN: REAL_ARDIA_BIN,
   PATH: [...EXTRA_PATHS, process.env.PATH || "/usr/bin:/bin"].join(":"),
 };
 
 let activeChild = null;
+let activeBrowseCleanup = null;
+
+function cleanupBrowseSession(sessionName) {
+  if (!sessionName) return;
+  try {
+    const cleaner = spawn("ardia", ["browse", "close", "--session", sessionName], {
+      env: CHILD_ENV,
+      cwd: WORKSPACE_DIR,
+      stdio: "ignore",
+    });
+    const timer = setTimeout(() => {
+      try { cleaner.kill("SIGTERM"); } catch {}
+    }, 8000);
+    cleaner.on("close", () => clearTimeout(timer));
+    cleaner.on("error", () => clearTimeout(timer));
+  } catch {
+    // ignore if ardia is unavailable
+  }
+}
 
 function sendMessage(obj) {
   const json = JSON.stringify(obj);
@@ -167,6 +227,11 @@ function handleAbort() {
     } catch {}
     activeChild = null;
   }
+  if (activeBrowseCleanup) {
+    const fn = activeBrowseCleanup;
+    activeBrowseCleanup = null;
+    fn();
+  }
   sendMessage({ type: "aborted" });
 }
 
@@ -177,14 +242,38 @@ function handleSendMessage(msg) {
     } catch {}
     activeChild = null;
   }
+  if (activeBrowseCleanup) {
+    const fn = activeBrowseCleanup;
+    activeBrowseCleanup = null;
+    fn();
+  }
 
-  const { sessionId, fork, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, archived, agent, cwd } = msg;
+  const { sessionId, fork, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, autoCloseBrowseTabs, blockedWebsites: rawBlocked, archived, agent, cwd } = msg;
   if (!prompt || !String(prompt).trim()) {
     sendMessage({ type: "error", message: "Empty prompt." });
     return;
   }
 
+  const blockedWebsites = normalizeBlockedWebsites(rawBlocked);
+  const blockedContextRule =
+    (tabContext?.url ? findMatchingBlockRule(tabContext.url, blockedWebsites) : null) ||
+    (Array.isArray(extraTabs) ? extraTabs.map((t) => findMatchingBlockRule(t?.url, blockedWebsites)).find(Boolean) : null) ||
+    findBlockedTokenInText(prompt, blockedWebsites) ||
+    findBlockedTokenInText(selectedQuote, blockedWebsites);
+  if (blockedContextRule) {
+    sendMessage({
+      type: "error",
+      message: `Blocked website (${blockedContextRule}): AI chat and CLI access are disabled for this site.`,
+    });
+    return;
+  }
+
   let contextLines = [];
+  if (blockedWebsites.length > 0) {
+    contextLines.push(
+      `[Blocked Websites Policy: NEVER read, fetch, search, open, or inspect any URL, domain, or open tab matching: ${blockedWebsites.join(", ")}.]`
+    );
+  }
   if (tabContext && (tabContext.title || tabContext.url)) {
     contextLines.push(`[Active Ardia Tab: "${tabContext.title || ""}" (${tabContext.url || ""})]`);
   }
@@ -226,12 +315,29 @@ function handleSendMessage(msg) {
     }
   }
 
+  const browseSession = `ardia-chat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const shouldAutoClose = autoCloseBrowseTabs !== false;
+  let usedArdiaBrowse = false;
+  let browseCleaned = false;
+  const triggerBrowseCleanup = () => {
+    if (browseCleaned) return;
+    browseCleaned = true;
+    if (shouldAutoClose && usedArdiaBrowse) {
+      cleanupBrowseSession(browseSession);
+    }
+  };
+
   const child = spawn(OPENCODE_BIN, args, {
-    env: CHILD_ENV,
+    env: {
+      ...CHILD_ENV,
+      AGENT_BROWSER_SESSION: browseSession,
+      ARDIA_BLOCKED_WEBSITES: JSON.stringify(blockedWebsites),
+    },
     cwd: runCwd,
     stdio: ["ignore", "pipe", "pipe"],
   });
   activeChild = child;
+  activeBrowseCleanup = triggerBrowseCleanup;
 
   let detectedSessionId = sessionId || null;
   let lineBuffer = "";
@@ -312,6 +418,32 @@ function handleSendMessage(msg) {
           inp.name ||
           "";
 
+        const cmdText = String(inp.command || inp.cmd || "");
+        if (blockedWebsites.length > 0) {
+          const toolBlockedRule =
+            findMatchingBlockRule(primaryUrl, blockedWebsites) ||
+            findBlockedTokenInText(cmdText, blockedWebsites) ||
+            findBlockedTokenInText(String(inp.query || inp.search || inp.q || ""), blockedWebsites);
+          if (toolBlockedRule) {
+            try { child.kill("SIGTERM"); } catch {}
+            if (activeChild === child) activeChild = null;
+            sendMessage({
+              type: "error",
+              message: `Stopped: Tool attempted to access blocked website (${toolBlockedRule}).`,
+            });
+            return;
+          }
+        }
+        const lowerToolName = String(toolName).toLowerCase();
+        if (
+          /\bardia\b/.test(cmdText) ||
+          lowerToolName === "shell" ||
+          lowerToolName === "bash" ||
+          lowerToolName.includes("browse")
+        ) {
+          usedArdiaBrowse = true;
+        }
+
         // Collect source URLs for web fetch / web search tools
         const urlSet = new Set();
         if (primaryUrl) urlSet.add(primaryUrl);
@@ -361,11 +493,15 @@ function handleSendMessage(msg) {
 
   child.on("error", (err) => {
     if (activeChild === child) activeChild = null;
+    if (activeBrowseCleanup === triggerBrowseCleanup) activeBrowseCleanup = null;
+    triggerBrowseCleanup();
     sendMessage({ type: "error", message: `Failed to spawn opencode: ${err.message}` });
   });
 
   child.on("close", (code) => {
     if (activeChild === child) activeChild = null;
+    if (activeBrowseCleanup === triggerBrowseCleanup) activeBrowseCleanup = null;
+    triggerBrowseCleanup();
     if (code !== 0 && !emittedAnyText && stderrBuffer.trim()) {
       sendMessage({ type: "error", message: stderrBuffer.trim() });
     }

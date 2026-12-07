@@ -138,3 +138,23 @@ export const PinIcon: React.FC<{ className?: string }> = ({ className }) => (
   </svg>
 );
 
+export const FocusTabIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg className={className} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="4.5" stroke="currentColor" strokeWidth="1.35" />
+    <circle cx="8" cy="8" r="1.4" fill="currentColor" />
+    <path d="M8 1.5V3.3M8 12.7V14.5M1.5 8H3.3M12.7 8H14.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+  </svg>
+);
+
+export const ShieldOffIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M12 3l7 3v5c0 4.6-2.9 8.6-7 10-4.1-1.4-7-5.4-7-10V6l7-3Z"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinejoin="round"
+    />
+    <path d="M8.5 8.5l7 7M15.5 8.5l-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+  </svg>
+);
+

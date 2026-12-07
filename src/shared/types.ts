@@ -1,3 +1,5 @@
+import type { ShortcutMap } from "./shortcuts";
+
 export interface ModelInfo {
   id: string;
   name: string;
@@ -26,6 +28,10 @@ export interface AppSettings {
   includeTabByDefault: boolean;
   textSelectionPopup: boolean;
   notifyWhenDone: boolean;
+  autoCloseBrowseTabs: boolean;
+  isolateChatPerTab: boolean;
+  shortcuts: ShortcutMap;
+  blockedWebsites: string[];
 }
 
 export interface TabContext {

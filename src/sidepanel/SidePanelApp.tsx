@@ -4,9 +4,13 @@ import {
   DEFAULT_QUICK_PROMPTS,
   DEFAULT_SETTINGS,
   HOST_NAME,
+  mergeAppSettings,
   migrateDefaultQuickPrompts,
 } from "../shared/constants";
+import { matchesShortcut } from "../shared/shortcuts";
+import { findBlockedTokenInText, findMatchingBlockRule, isUrlBlocked } from "../shared/siteBlock";
 import { createTextStreamer, type TextStreamer } from "../shared/stream";
+import { useOpenTabs } from "../shared/useOpenTabs";
 import type {
   AppSettings,
   AttachmentItem,
@@ -16,8 +20,29 @@ import type {
   ModelInfo,
   QuickPrompt,
   TabContext,
+  WorkMeta,
   WorkStep,
 } from "../shared/types";
+
+interface ActiveRun {
+  chatKey: string;
+  tabId: number | null;
+  turnId: string;
+  port: chrome.runtime.Port;
+  streamer: TextStreamer | null;
+  accText: string;
+  streamingText: string | null;
+  startedAt: number;
+  steps: WorkStep[];
+  liveWork: { summary: string; steps: WorkStep[] };
+  timer: number | null;
+  sessionId: string | null;
+  needsFork: boolean;
+  title: string;
+  messages: ChatMessage[];
+  totalTokens: number;
+  finished: boolean;
+}
 import { ChatMessages } from "../components/ChatMessages";
 import {
   CaptureIcon,
@@ -27,12 +52,14 @@ import {
   PinIcon,
   PlusIcon,
   SendIcon,
+  ShieldOffIcon,
   StopIcon,
 } from "../components/Icons";
 import { ModelEffortPicker } from "../components/ModelEffortPicker";
 import { ImageLightbox } from "../components/ImageLightbox";
 
 export const SidePanelApp: React.FC = () => {
+  const { isTabOpen, focusTab } = useOpenTabs();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[]>(DEFAULT_QUICK_PROMPTS);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -64,6 +91,7 @@ export const SidePanelApp: React.FC = () => {
   const [prompt, setPrompt] = useState("");
 
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+  const [sessionIndex, setSessionIndex] = useState(0);
   const [isCapturing, setIsCapturing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -93,14 +121,38 @@ export const SidePanelApp: React.FC = () => {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [liveWork, setLiveWork] = useState<{ summary: string; steps: WorkStep[] } | null>(null);
+  const [runningKeys, setRunningKeys] = useState<string[]>([]);
 
-  const portRef = useRef<chrome.runtime.Port | null>(null);
-  const streamerRef = useRef<TextStreamer | null>(null);
-  const accTextRef = useRef("");
-  const workRef = useRef<{ startedAt: number; steps: WorkStep[]; timer: number | null } | null>(null);
+  useEffect(() => {
+    const notifyFocus = (focused: boolean) => {
+      chrome.runtime.sendMessage({ type: "agent_panel_focus", focused }, () => { void chrome.runtime.lastError; });
+    };
+    notifyFocus(document.hasFocus());
+    const onFocus = () => notifyFocus(true);
+    const onBlur = () => notifyFocus(false);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      notifyFocus(false);
+    };
+  }, []);
+
+  const controlPortRef = useRef<chrome.runtime.Port | null>(null);
+  const runsRef = useRef<Map<string, ActiveRun>>(new Map());
+  const chatHistoryRef = useRef<Record<string, ChatEntry>>({});
+  const tabSessionsRef = useRef<Record<string, string>>({});
+  const activeTabIdRef = useRef<number | null>(null);
+  const myWindowIdRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const sessionListRef = useRef<HTMLDivElement>(null);
+
+  const syncRunningKeys = useCallback(() => {
+    setRunningKeys(Array.from(runsRef.current.keys()));
+  }, []);
 
   // Refs for latest state inside Native Messaging callbacks
   const stateRef = useRef({
@@ -140,16 +192,27 @@ export const SidePanelApp: React.FC = () => {
         title: string;
         messages: ChatMessage[];
         totalTokens: number;
+        tabId: number | null;
       }> = {}
     ) => {
       const cur = stateRef.current;
       const key = override.key !== undefined ? override.key : cur.localChatKey;
       if (!key) return;
+      const targetTabId = override.tabId !== undefined ? override.tabId : (cur.activeTab?.id ?? activeTabIdRef.current);
       chrome.storage.local.get(["chatHistory", "tabSessions"], (res) => {
         const hist: Record<string, ChatEntry> = { ...((res.chatHistory as Record<string, ChatEntry>) || {}) };
         const tabs: Record<string, string> = { ...((res.tabSessions as Record<string, string>) || {}) };
-        if (override.migrateFrom && override.migrateFrom !== key && hist[override.migrateFrom]) {
-          delete hist[override.migrateFrom];
+        if (override.migrateFrom && override.migrateFrom !== key) {
+          if (hist[override.migrateFrom]) {
+            const oldPinned = hist[override.migrateFrom].pinned;
+            delete hist[override.migrateFrom];
+            if (oldPinned && !hist[key]?.pinned) {
+              hist[key] = { ...(hist[key] || ({} as ChatEntry)), pinned: true };
+            }
+          }
+          for (const [tid, mapped] of Object.entries(tabs)) {
+            if (mapped === override.migrateFrom) tabs[tid] = key;
+          }
         }
         hist[key] = {
           sessionId: override.sessionId !== undefined ? override.sessionId : cur.sessionId,
@@ -160,9 +223,11 @@ export const SidePanelApp: React.FC = () => {
           totalTokens: override.totalTokens !== undefined ? override.totalTokens : cur.totalTokens,
           updatedAt: Date.now(),
         };
-        if (cur.activeTab?.id) {
-          tabs[String(cur.activeTab.id)] = key;
+        if (typeof targetTabId === "number") {
+          tabs[String(targetTabId)] = key;
         }
+        chatHistoryRef.current = hist;
+        tabSessionsRef.current = tabs;
         setChatHistory(hist);
         chrome.storage.local.set({ chatHistory: hist, tabSessions: tabs, lastChatKey: key });
       });
@@ -170,52 +235,99 @@ export const SidePanelApp: React.FC = () => {
     []
   );
 
-  const loadChatByKey = useCallback((key: string, histSource?: Record<string, ChatEntry>) => {
-    const apply = (hist: Record<string, ChatEntry>) => {
-      const entry = hist[key];
-      if (!entry) return;
-      setLocalChatKey(key);
-      setSessionId(entry.sessionId || (key.startsWith("local-") ? null : key));
-      setNeedsFork(Boolean(entry.needsFork));
-      setSessionTitle(entry.title || "Untitled chat");
-      setMessages(Array.isArray(entry.messages) ? entry.messages.slice() : []);
-      setTotalTokens(entry.totalTokens || 0);
-      setTimeout(scrollToBottom, 20);
-    };
-    if (histSource) {
-      apply(histSource);
-    } else {
-      chrome.storage.local.get(["chatHistory"], (res) => {
-        const hist = (res.chatHistory as Record<string, ChatEntry>) || {};
-        setChatHistory(hist);
-        apply(hist);
-      });
-    }
-  }, [scrollToBottom]);
-
-  const finishWork = useCallback((cancelled = false) => {
-    const w = workRef.current;
-    if (!w) return null;
-    if (w.timer !== null) clearInterval(w.timer);
-    workRef.current = null;
+  const resetViewToNewChat = useCallback((clearTabBinding = false) => {
+    setSessionId(null);
+    setNeedsFork(false);
+    setLocalChatKey(null);
+    setSessionTitle("New chat");
+    setMessages([]);
+    setTotalTokens(0);
+    setIsStreaming(false);
+    setStreamingText(null);
     setLiveWork(null);
-    const secs = Math.max(1, Math.round((Date.now() - w.startedAt) / 1000));
+    if (clearTabBinding) {
+      const tid = stateRef.current.activeTab?.id ?? activeTabIdRef.current;
+      if (typeof tid === "number") {
+        delete tabSessionsRef.current[String(tid)];
+        chrome.storage.local.get(["tabSessions"], (res) => {
+          const tabs = { ...((res.tabSessions as Record<string, string>) || {}) };
+          delete tabs[String(tid)];
+          tabSessionsRef.current = tabs;
+          chrome.storage.local.set({ tabSessions: tabs, lastChatKey: null });
+        });
+      }
+    }
+  }, []);
+
+  const loadChatByKey = useCallback(
+    (key: string, histSource?: Record<string, ChatEntry>, bindToCurrentTab = false) => {
+      const apply = (hist: Record<string, ChatEntry>) => {
+        const activeRun = runsRef.current.get(key);
+        const entry = hist[key];
+        if (!entry && !activeRun) return;
+        setLocalChatKey(key);
+        setSessionId(activeRun ? activeRun.sessionId : entry?.sessionId || (key.startsWith("local-") ? null : key));
+        setNeedsFork(activeRun ? activeRun.needsFork : Boolean(entry?.needsFork));
+        setSessionTitle(activeRun ? activeRun.title : entry?.title || "Untitled chat");
+        setMessages(activeRun ? activeRun.messages.slice() : Array.isArray(entry?.messages) ? entry!.messages.slice() : []);
+        setTotalTokens(activeRun ? activeRun.totalTokens : entry?.totalTokens || 0);
+        if (activeRun) {
+          setIsStreaming(true);
+          setStreamingText(activeRun.streamingText);
+          setLiveWork({ ...activeRun.liveWork, steps: activeRun.liveWork.steps.slice() });
+        } else {
+          setIsStreaming(false);
+          setStreamingText(null);
+          setLiveWork(null);
+        }
+        if (bindToCurrentTab) {
+          const tid = stateRef.current.activeTab?.id ?? activeTabIdRef.current;
+          if (typeof tid === "number") {
+            tabSessionsRef.current[String(tid)] = key;
+            chrome.storage.local.get(["tabSessions"], (res) => {
+              const tabs = { ...((res.tabSessions as Record<string, string>) || {}), [String(tid)]: key };
+              tabSessionsRef.current = tabs;
+              chrome.storage.local.set({ tabSessions: tabs, lastChatKey: key });
+            });
+          }
+        }
+        setTimeout(scrollToBottom, 20);
+      };
+      if (histSource) {
+        apply(histSource);
+      } else {
+        chrome.storage.local.get(["chatHistory"], (res) => {
+          const hist = (res.chatHistory as Record<string, ChatEntry>) || {};
+          chatHistoryRef.current = hist;
+          setChatHistory(hist);
+          apply(hist);
+        });
+      }
+    },
+    [scrollToBottom]
+  );
+
+  const buildWorkMeta = (run: ActiveRun, cancelled: boolean): WorkMeta | null => {
+    const secs = Math.max(1, Math.round((Date.now() - run.startedAt) / 1000));
     let summary = "";
-    if (w.steps.length === 0 && !cancelled) {
+    if (run.steps.length === 0 && !cancelled) {
       if (secs > 1) summary = `Thought for ${secs}s`;
     } else {
-      const stepText = w.steps.length > 0 ? ` · ${w.steps.length} ${w.steps.length === 1 ? "step" : "steps"}` : "";
+      const stepText = run.steps.length > 0 ? ` · ${run.steps.length} ${run.steps.length === 1 ? "step" : "steps"}` : "";
       summary = cancelled ? `Stopped after ${secs}s${stepText}` : `Worked for ${secs}s${stepText}`;
     }
-    return summary ? { summary, steps: w.steps.slice() } : null;
-  }, []);
+    return summary ? { summary, steps: run.steps.slice() } : null;
+  };
 
   const refreshActiveTab = useCallback(async () => {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (typeof tab?.id === "number") {
+        activeTabIdRef.current = tab.id;
+      }
       if (!tab?.url || tab.url.startsWith("chrome://") || tab.url.startsWith("ardia://")) {
         setActiveTab(null);
-        return null;
+        return tab?.id ? { id: tab.id, tab: null as TabContext | null } : null;
       }
       let domain = "";
       try { domain = new URL(tab.url).hostname.replace(/^www\./, ""); } catch {}
@@ -227,7 +339,7 @@ export const SidePanelApp: React.FC = () => {
         favIconUrl: tab.favIconUrl || "",
       };
       setActiveTab(info);
-      return info;
+      return { id: tab.id ?? null, tab: info };
     } catch {
       return null;
     }
@@ -242,12 +354,49 @@ export const SidePanelApp: React.FC = () => {
     };
     document.addEventListener("click", closeMenus);
 
-    const onTabActivated = () => { void refreshActiveTab(); };
+    const switchToTabChat = (tabId: number) => {
+      if (stateRef.current.settings.isolateChatPerTab === false) return;
+      const mappedKey = tabSessionsRef.current[String(tabId)];
+      if (mappedKey && (runsRef.current.has(mappedKey) || chatHistoryRef.current[mappedKey])) {
+        if (stateRef.current.localChatKey !== mappedKey) {
+          loadChatByKey(mappedKey, chatHistoryRef.current);
+        }
+      } else {
+        resetViewToNewChat(false);
+      }
+    };
+
+    const onTabActivated = (activeInfo: chrome.tabs.TabActiveInfo) => {
+      if (myWindowIdRef.current !== null && activeInfo.windowId !== myWindowIdRef.current) return;
+      const prevTabId = activeTabIdRef.current;
+      void refreshActiveTab().then((res) => {
+        const currentId = res?.id ?? activeInfo.tabId;
+        if (typeof currentId === "number" && currentId !== prevTabId) {
+          switchToTabChat(currentId);
+        }
+      });
+    };
+    chrome.windows.getCurrent((win) => {
+      if (typeof win?.id === "number") myWindowIdRef.current = win.id;
+    });
     const onTabUpdated = (_tabId: number, info: chrome.tabs.TabChangeInfo) => {
       if (info.status === "complete" || info.title || info.url) void refreshActiveTab();
     };
+    const onTabRemoved = (tabId: number) => {
+      const key = String(tabId);
+      if (tabSessionsRef.current[key]) {
+        delete tabSessionsRef.current[key];
+        chrome.storage.local.get(["tabSessions"], (res) => {
+          const tabs = { ...((res.tabSessions as Record<string, string>) || {}) };
+          delete tabs[key];
+          tabSessionsRef.current = tabs;
+          chrome.storage.local.set({ tabSessions: tabs });
+        });
+      }
+    };
     chrome.tabs.onActivated.addListener(onTabActivated);
     chrome.tabs.onUpdated.addListener(onTabUpdated);
+    chrome.tabs.onRemoved.addListener(onTabRemoved);
 
     const onRuntimeMsg = (msg: Record<string, unknown>) => {
       if (msg?.type === "close_sidepanel") {
@@ -261,7 +410,7 @@ export const SidePanelApp: React.FC = () => {
         }
       } else if (msg?.type === "continue_chat_ready" && typeof msg.chatKey === "string") {
         chrome.storage.local.remove("pendingChatKey");
-        loadChatByKey(msg.chatKey);
+        loadChatByKey(msg.chatKey, undefined, true);
         inputRef.current?.focus();
       } else if (msg?.type === "capture_attached" && msg.capture) {
         const cap = msg.capture as AttachmentItem;
@@ -288,7 +437,7 @@ export const SidePanelApp: React.FC = () => {
     const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area !== "local") return;
       if (changes.settings?.newValue) {
-        const next = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue as Partial<AppSettings>) };
+        const next = mergeAppSettings(changes.settings.newValue as Partial<AppSettings>);
         setSettings(next);
         applyTheme(next.theme);
         setIncludeTabContext(next.includeTabByDefault);
@@ -301,16 +450,21 @@ export const SidePanelApp: React.FC = () => {
         setQuickPrompts(changes.quickPrompts.newValue as QuickPrompt[]);
       }
       if (changes.chatHistory?.newValue) {
-        setChatHistory(changes.chatHistory.newValue as Record<string, ChatEntry>);
+        const nextHist = changes.chatHistory.newValue as Record<string, ChatEntry>;
+        chatHistoryRef.current = nextHist;
+        setChatHistory(nextHist);
+      }
+      if (changes.tabSessions?.newValue) {
+        tabSessionsRef.current = changes.tabSessions.newValue as Record<string, string>;
       }
     };
     chrome.storage.onChanged.addListener(onStorageChanged);
 
-    // Connect Native Messaging
+    // Control Native Messaging port (health + model list; each chat run uses its own dedicated port)
     let port: chrome.runtime.Port | null = null;
     try {
       port = chrome.runtime.connectNative(HOST_NAME);
-      portRef.current = port;
+      controlPortRef.current = port;
       setHostStatus((s) => ({ ...s, connected: true, error: null }));
 
       port.onMessage.addListener((msg) => {
@@ -345,127 +499,12 @@ export const SidePanelApp: React.FC = () => {
             });
             break;
           }
-
-          case "session":
-            if (msg.sessionId) {
-              const oldKey = stateRef.current.localChatKey;
-              setSessionId(msg.sessionId);
-              setNeedsFork(false);
-              setLocalChatKey(msg.sessionId);
-              persistChat({ key: msg.sessionId, migrateFrom: oldKey, sessionId: msg.sessionId, needsFork: false });
-            }
-            break;
-
-          case "thinking":
-          case "tool": {
-            const step: WorkStep =
-              msg.type === "thinking"
-                ? { name: "thinking", status: "", detail: msg.text || "" }
-                : {
-                    name: msg.name || "tool",
-                    status: msg.status || "",
-                    detail: msg.detail || "",
-                    url: msg.url || undefined,
-                    urls: Array.isArray(msg.urls) ? msg.urls : undefined,
-                  };
-            if (workRef.current) {
-              workRef.current.steps.push(step);
-              const secs = Math.max(1, Math.round((Date.now() - workRef.current.startedAt) / 1000));
-              setLiveWork({ summary: `Working · ${secs}s · ${step.name}`, steps: workRef.current.steps.slice() });
-            }
-            break;
-          }
-
-          case "usage":
-            if (msg.totalTokens) {
-              setTotalTokens(msg.totalTokens);
-              persistChat({ totalTokens: msg.totalTokens });
-            }
-            break;
-
-          case "delta":
-            if (!streamerRef.current) {
-              accTextRef.current = "";
-              setStreamingText("");
-              streamerRef.current = createTextStreamer(
-                (partial) => setStreamingText(partial),
-                scrollToBottom
-              );
-            }
-            accTextRef.current += msg.text || "";
-            streamerRef.current.push(msg.text || "");
-            break;
-
-          case "done": {
-            streamerRef.current?.flush();
-            streamerRef.current = null;
-            const workMeta = finishWork(false);
-            const finalReply = accTextRef.current;
-            accTextRef.current = "";
-            setStreamingText(null);
-            setIsStreaming(false);
-
-            const sid = msg.sessionId || stateRef.current.sessionId;
-            if (finalReply) {
-              const nextMsgs: ChatMessage[] = [
-                ...stateRef.current.messages,
-                { role: "assistant", text: finalReply, workMeta },
-              ];
-              setMessages(nextMsgs);
-              persistChat({ key: sid || stateRef.current.localChatKey, sessionId: sid, messages: nextMsgs });
-            }
-            if (
-              stateRef.current.settings.notifyWhenDone &&
-              (!document.hasFocus() || document.visibilityState !== "visible") &&
-              chrome.notifications
-            ) {
-              const preview = (finalReply || "Task completed.").replace(/[#*`>_]/g, "").replace(/\s+/g, " ").trim().slice(0, 140);
-              chrome.notifications.create(`ardia-done-${Date.now()}`, {
-                type: "basic",
-                iconUrl: chrome.runtime.getURL("icon.png"),
-                title: stateRef.current.sessionTitle !== "New chat" ? stateRef.current.sessionTitle : "Ardia Chat",
-                message: preview || "OpenCode finished your task.",
-              });
-            }
-            break;
-          }
-
-          case "aborted": {
-            streamerRef.current?.flush();
-            streamerRef.current = null;
-            const workMeta = finishWork(true);
-            const partial = accTextRef.current;
-            accTextRef.current = "";
-            setStreamingText(null);
-            setIsStreaming(false);
-            if (partial) {
-              const nextMsgs: ChatMessage[] = [...stateRef.current.messages, { role: "assistant", text: partial, workMeta }];
-              setMessages(nextMsgs);
-              persistChat({ messages: nextMsgs });
-            }
-            break;
-          }
-
-          case "error": {
-            streamerRef.current = null;
-            finishWork(true);
-            setStreamingText(null);
-            setIsStreaming(false);
-            const nextMsgs: ChatMessage[] = [
-              ...stateRef.current.messages,
-              { role: "assistant", text: `Error: ${msg.message || "Unknown error"}` },
-            ];
-            setMessages(nextMsgs);
-            persistChat({ messages: nextMsgs });
-            break;
-          }
         }
       });
 
       port.onDisconnect.addListener(() => {
         const err = chrome.runtime.lastError?.message || "Native host disconnected.";
-        portRef.current = null;
-        setIsStreaming(false);
+        controlPortRef.current = null;
         setHostStatus((s) => ({ ...s, connected: false, error: `OpenCode host offline: ${err}\nRun host/install.sh and reload.` }));
       });
 
@@ -479,7 +518,7 @@ export const SidePanelApp: React.FC = () => {
     chrome.storage.local.get(
       ["settings", "quickPrompts", "selectedModel", "selectedEffort", "chatHistory", "tabSessions", "lastChatKey", "pendingSelection", "pendingChatKey"],
       async (res) => {
-        const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...((res.settings as Partial<AppSettings>) || {}) };
+        const mergedSettings: AppSettings = mergeAppSettings(res.settings as Partial<AppSettings>);
         setSettings(mergedSettings);
         setIncludeTabContext(mergedSettings.includeTabByDefault);
         applyTheme(mergedSettings.theme);
@@ -497,13 +536,21 @@ export const SidePanelApp: React.FC = () => {
         setSelectedEffort(initEffort);
 
         const hist = (res.chatHistory as Record<string, ChatEntry>) || {};
+        const tabsMap = (res.tabSessions as Record<string, string>) || {};
+        chatHistoryRef.current = hist;
+        tabSessionsRef.current = tabsMap;
         setChatHistory(hist);
-        const tab = await refreshActiveTab();
-        const tabKey = tab?.id ? ((res.tabSessions as Record<string, string>) || {})[String(tab.id)] : null;
-        const restoreKey = (res.pendingChatKey as string) || tabKey || (res.lastChatKey as string);
-        if (res.pendingChatKey) chrome.storage.local.remove("pendingChatKey");
+
+        const tabRes = await refreshActiveTab();
+        const curTabId = tabRes?.id ?? null;
+        const tabKey = curTabId !== null ? tabsMap[String(curTabId)] : null;
+        const pendingKey = res.pendingChatKey as string | undefined;
+        const restoreKey =
+          pendingKey ||
+          (mergedSettings.isolateChatPerTab !== false ? tabKey : tabKey || (res.lastChatKey as string));
+        if (pendingKey) chrome.storage.local.remove("pendingChatKey");
         if (restoreKey && hist[restoreKey]) {
-          loadChatByKey(restoreKey, hist);
+          loadChatByKey(restoreKey, hist, Boolean(pendingKey));
         }
         const pendingSel = res.pendingSelection as { text?: string } | undefined;
         if (pendingSel?.text) {
@@ -517,11 +564,21 @@ export const SidePanelApp: React.FC = () => {
       document.removeEventListener("click", closeMenus);
       chrome.tabs.onActivated.removeListener(onTabActivated);
       chrome.tabs.onUpdated.removeListener(onTabUpdated);
+      chrome.tabs.onRemoved.removeListener(onTabRemoved);
       chrome.runtime.onMessage.removeListener(onRuntimeMsg);
       chrome.storage.onChanged.removeListener(onStorageChanged);
       port?.disconnect();
+      for (const run of runsRef.current.values()) {
+        if (run.timer !== null) clearInterval(run.timer);
+        chrome.runtime.sendMessage({ type: "agent_turn_end", turnId: run.turnId }, () => { void chrome.runtime.lastError; });
+        try {
+          run.port.postMessage({ type: "abort" });
+          run.port.disconnect();
+        } catch {}
+      }
+      runsRef.current.clear();
     };
-  }, [finishWork, loadChatByKey, persistChat, refreshActiveTab, scrollToBottom, showToast]);
+  }, [loadChatByKey, refreshActiveTab, resetViewToNewChat, showToast]);
 
   const handleFiles = (fileList: FileList | File[]) => {
     for (const file of Array.from(fileList)) {
@@ -563,51 +620,282 @@ export const SidePanelApp: React.FC = () => {
   };
 
   const startNewChat = () => {
-    setSessionId(null);
-    setNeedsFork(false);
-    setLocalChatKey(null);
-    setSessionTitle("New chat");
-    setMessages([]);
-    setTotalTokens(0);
-    setStreamingText(null);
-    if (activeTab?.id) {
-      chrome.storage.local.get(["tabSessions"], (res) => {
-        const tabs = { ...((res.tabSessions as Record<string, string>) || {}) };
-        delete tabs[String(activeTab.id)];
-        chrome.storage.local.set({ tabSessions: tabs, lastChatKey: null });
-      });
-    }
+    resetViewToNewChat(true);
   };
 
   const dispatchToHost = (
     apiPrompt: string,
     opts: {
+      chatKey: string;
+      chatSessionId: string | null;
+      chatNeedsFork: boolean;
+      chatTitle: string;
+      initialMessages: ChatMessage[];
+      initialTokens: number;
       tabContext: TabContext | null;
       extraTabs: TabContext[];
       selectedQuote?: string;
       files?: AttachmentItem[];
     }
   ) => {
-    if (!portRef.current) return;
-    setIsStreaming(true);
+    if (!hostStatus.connected) return;
+
+    let runPort: chrome.runtime.Port;
+    try {
+      runPort = chrome.runtime.connectNative(HOST_NAME);
+    } catch (err) {
+      showToast(`Failed to connect to host: ${(err as Error).message}`);
+      return;
+    }
+
+    const turnId = `sp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const tabId = opts.tabContext?.id ?? activeTab?.id ?? activeTabIdRef.current;
+    const attachedTabIds: number[] = [];
+    if (typeof opts.tabContext?.id === "number") attachedTabIds.push(opts.tabContext.id);
+    for (const et of opts.extraTabs || []) {
+      if (typeof et?.id === "number") attachedTabIds.push(et.id);
+    }
+    const keepOpenedTabs =
+      /\b(open|launch|go to|navigate to|pull up)\b.*\b(tab|page|site|url|link|https?:|\.com|\.org|\.io|\.dev)\b|\bopen\s+(https?:|www\.|[a-z0-9-]+\.[a-z]{2,})/i.test(
+        apiPrompt
+      );
+    chrome.runtime.sendMessage(
+      {
+        type: "agent_turn_start",
+        turnId,
+        autoClose: settings.autoCloseBrowseTabs !== false,
+        attachedTabIds,
+        keepOpenedTabs,
+      },
+      () => { void chrome.runtime.lastError; }
+    );
+
     const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      if (!workRef.current) return;
+    const run: ActiveRun = {
+      chatKey: opts.chatKey,
+      tabId: typeof tabId === "number" ? tabId : null,
+      turnId,
+      port: runPort,
+      streamer: null,
+      accText: "",
+      streamingText: null,
+      startedAt,
+      steps: [],
+      liveWork: { summary: "Working · 0s", steps: [] },
+      timer: null,
+      sessionId: opts.chatSessionId,
+      needsFork: opts.chatNeedsFork,
+      title: opts.chatTitle,
+      messages: opts.initialMessages.slice(),
+      totalTokens: opts.initialTokens,
+      finished: false,
+    };
+
+    const isViewingRun = () => stateRef.current.localChatKey === run.chatKey;
+
+    run.timer = window.setInterval(() => {
+      if (run.finished) return;
       const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const latest = workRef.current.steps[workRef.current.steps.length - 1];
-      setLiveWork({
+      const latest = run.steps[run.steps.length - 1];
+      run.liveWork = {
         summary: latest ? `Working · ${secs}s · ${latest.name}` : `Working · ${secs}s`,
-        steps: workRef.current.steps.slice(),
-      });
+        steps: run.steps.slice(),
+      };
+      if (isViewingRun()) setLiveWork({ ...run.liveWork, steps: run.liveWork.steps.slice() });
     }, 500);
-    workRef.current = { startedAt, steps: [], timer };
+
+    const finalizeRun = (finalMessages: ChatMessage[], notifyDone = false, previewText = "") => {
+      if (run.finished) return;
+      run.finished = true;
+      if (run.timer !== null) {
+        clearInterval(run.timer);
+        run.timer = null;
+      }
+      run.messages = finalMessages;
+      runsRef.current.delete(run.chatKey);
+      syncRunningKeys();
+      chrome.runtime.sendMessage({ type: "agent_turn_end", turnId: run.turnId }, () => { void chrome.runtime.lastError; });
+      try { run.port.disconnect(); } catch {}
+
+      persistChat({
+        key: run.chatKey,
+        sessionId: run.sessionId,
+        needsFork: run.needsFork,
+        title: run.title,
+        messages: finalMessages,
+        totalTokens: run.totalTokens,
+        tabId: run.tabId,
+      });
+
+      const viewing = isViewingRun();
+      if (viewing) {
+        setMessages(finalMessages);
+        setStreamingText(null);
+        setLiveWork(null);
+        setIsStreaming(false);
+      }
+
+      if (
+        notifyDone &&
+        stateRef.current.settings.notifyWhenDone &&
+        (!viewing || !document.hasFocus() || document.visibilityState !== "visible") &&
+        chrome.notifications
+      ) {
+        const preview = (previewText || "Task completed.").replace(/[#*`>_]/g, "").replace(/\s+/g, " ").trim().slice(0, 140);
+        chrome.notifications.create(`ardia-done-${Date.now()}`, {
+          type: "basic",
+          iconUrl: chrome.runtime.getURL("icon.png"),
+          title: run.title !== "New chat" ? run.title : "Ardia Chat",
+          message: preview || "OpenCode finished your task.",
+        });
+      }
+    };
+
+    runPort.onMessage.addListener((msg) => {
+      if (run.finished) return;
+      switch (msg.type) {
+        case "session":
+          if (msg.sessionId) {
+            const oldKey = run.chatKey;
+            const newKey = String(msg.sessionId);
+            if (oldKey !== newKey) {
+              runsRef.current.delete(oldKey);
+              run.chatKey = newKey;
+              runsRef.current.set(newKey, run);
+              syncRunningKeys();
+            }
+            run.sessionId = newKey;
+            run.needsFork = false;
+            if (stateRef.current.localChatKey === oldKey) {
+              setSessionId(newKey);
+              setNeedsFork(false);
+              setLocalChatKey(newKey);
+            }
+            persistChat({
+              key: newKey,
+              migrateFrom: oldKey,
+              sessionId: newKey,
+              needsFork: false,
+              title: run.title,
+              messages: run.messages,
+              totalTokens: run.totalTokens,
+              tabId: run.tabId,
+            });
+          }
+          break;
+
+        case "thinking":
+        case "tool": {
+          const step: WorkStep =
+            msg.type === "thinking"
+              ? { name: "thinking", status: "", detail: msg.text || "" }
+              : {
+                  name: msg.name || "tool",
+                  status: msg.status || "",
+                  detail: msg.detail || "",
+                  url: msg.url || undefined,
+                  urls: Array.isArray(msg.urls) ? msg.urls : undefined,
+                };
+          run.steps.push(step);
+          const secs = Math.max(1, Math.round((Date.now() - run.startedAt) / 1000));
+          run.liveWork = { summary: `Working · ${secs}s · ${step.name}`, steps: run.steps.slice() };
+          if (isViewingRun()) setLiveWork({ ...run.liveWork, steps: run.liveWork.steps.slice() });
+          break;
+        }
+
+        case "usage":
+          if (msg.totalTokens) {
+            run.totalTokens = msg.totalTokens;
+            if (isViewingRun()) setTotalTokens(msg.totalTokens);
+            persistChat({
+              key: run.chatKey,
+              sessionId: run.sessionId,
+              needsFork: run.needsFork,
+              title: run.title,
+              messages: run.messages,
+              totalTokens: run.totalTokens,
+              tabId: run.tabId,
+            });
+          }
+          break;
+
+        case "delta":
+          if (!run.streamer) {
+            run.accText = "";
+            run.streamingText = "";
+            if (isViewingRun()) setStreamingText("");
+            run.streamer = createTextStreamer(
+              (partial) => {
+                run.streamingText = partial;
+                if (isViewingRun()) setStreamingText(partial);
+              },
+              () => {
+                if (isViewingRun()) scrollToBottom();
+              }
+            );
+          }
+          run.accText += msg.text || "";
+          run.streamer.push(msg.text || "");
+          break;
+
+        case "done": {
+          run.streamer?.flush();
+          run.streamer = null;
+          const workMeta = buildWorkMeta(run, false);
+          const finalReply = run.accText;
+          if (msg.sessionId) run.sessionId = String(msg.sessionId);
+          const nextMsgs = finalReply
+            ? [...run.messages, { role: "assistant" as const, text: finalReply, workMeta }]
+            : run.messages;
+          finalizeRun(nextMsgs, true, finalReply);
+          break;
+        }
+
+        case "aborted": {
+          run.streamer?.flush();
+          run.streamer = null;
+          const workMeta = buildWorkMeta(run, true);
+          const partial = run.accText;
+          const nextMsgs = partial
+            ? [...run.messages, { role: "assistant" as const, text: partial, workMeta }]
+            : run.messages;
+          finalizeRun(nextMsgs, false);
+          break;
+        }
+
+        case "error": {
+          run.streamer = null;
+          const nextMsgs: ChatMessage[] = [
+            ...run.messages,
+            { role: "assistant", text: `Error: ${msg.message || "Unknown error"}` },
+          ];
+          finalizeRun(nextMsgs, false);
+          break;
+        }
+      }
+    });
+
+    runPort.onDisconnect.addListener(() => {
+      if (run.finished) return;
+      const err = chrome.runtime.lastError?.message || "Native host disconnected.";
+      const nextMsgs: ChatMessage[] = [
+        ...run.messages,
+        { role: "assistant", text: `Error: ${err}` },
+      ];
+      finalizeRun(nextMsgs, false);
+    });
+
+    runsRef.current.set(run.chatKey, run);
+    syncRunningKeys();
+    setIsStreaming(true);
+    setStreamingText(null);
     setLiveWork({ summary: "Working · 0s", steps: [] });
 
     const modelWithEffort = selectedModel && selectedEffort ? `${selectedModel}#${selectedEffort}` : selectedModel;
-    portRef.current.postMessage({
+    runPort.postMessage({
       type: "send_message",
-      sessionId,
-      fork: Boolean(needsFork && sessionId),
+      sessionId: opts.chatSessionId,
+      fork: Boolean(opts.chatNeedsFork && opts.chatSessionId),
       model: modelWithEffort,
       prompt: apiPrompt,
       files: opts.files || [],
@@ -615,6 +903,8 @@ export const SidePanelApp: React.FC = () => {
       selectedQuote: opts.selectedQuote || "",
       extraTabs: opts.extraTabs,
       autoApprove: true,
+      autoCloseBrowseTabs: settings.autoCloseBrowseTabs !== false,
+      blockedWebsites: settings.blockedWebsites || [],
       agent: settings.agent,
       cwd: settings.cwd,
     });
@@ -622,48 +912,83 @@ export const SidePanelApp: React.FC = () => {
   };
 
   const handleRegenerate = (assistantIdx: number) => {
-    if (isStreaming || !portRef.current) return;
-    // Find the preceding user message
+    if (isStreaming || !hostStatus.connected) return;
     let userIdx = assistantIdx - 1;
     while (userIdx >= 0 && messages[userIdx].role !== "user") userIdx--;
     if (userIdx < 0) return;
     const userMsg = messages[userIdx];
     const trimmedMsgs = messages.slice(0, userIdx + 1);
+    const chatKey = localChatKey || sessionId || `local-${Date.now()}`;
+    setLocalChatKey(chatKey);
     setMessages(trimmedMsgs);
-    persistChat({ messages: trimmedMsgs });
+    persistChat({ key: chatKey, messages: trimmedMsgs });
     dispatchToHost(userMsg.text, {
+      chatKey,
+      chatSessionId: sessionId,
+      chatNeedsFork: needsFork,
+      chatTitle: sessionTitle,
+      initialMessages: trimmedMsgs,
+      initialTokens: totalTokens,
       tabContext: userMsg.tabContext || null,
       extraTabs: userMsg.extraTabs || [],
     });
   };
 
   const handleEditMessage = (userIdx: number, newText: string) => {
-    if (isStreaming || !portRef.current) return;
+    if (isStreaming || !hostStatus.connected) return;
     const oldMsg = messages[userIdx];
     if (!oldMsg || oldMsg.role !== "user") return;
     const updatedUser: ChatMessage = { ...oldMsg, text: newText };
     const trimmedMsgs = [...messages.slice(0, userIdx), updatedUser];
+    const chatKey = localChatKey || sessionId || `local-${Date.now()}`;
+    setLocalChatKey(chatKey);
     setMessages(trimmedMsgs);
-    persistChat({ messages: trimmedMsgs });
+    persistChat({ key: chatKey, messages: trimmedMsgs });
     dispatchToHost(newText, {
+      chatKey,
+      chatSessionId: sessionId,
+      chatNeedsFork: needsFork,
+      chatTitle: sessionTitle,
+      initialMessages: trimmedMsgs,
+      initialTokens: totalTokens,
       tabContext: updatedUser.tabContext || null,
       extraTabs: updatedUser.extraTabs || [],
     });
   };
 
   const sendCurrentPrompt = () => {
+    if (activeTab?.url && isUrlBlocked(activeTab.url, settings.blockedWebsites)) {
+      showToast("AI features are blocked on this website.");
+      return;
+    }
     if (isStreaming) {
-      portRef.current?.postMessage({ type: "abort" });
+      const activeRun = localChatKey ? runsRef.current.get(localChatKey) : undefined;
+      activeRun?.port.postMessage({ type: "abort" });
       return;
     }
     const trimmed = prompt.trim();
-    if ((!trimmed && !activeQuickPrompt) || !portRef.current) return;
+    if ((!trimmed && !activeQuickPrompt) || !hostStatus.connected) return;
+
+    const blockedTabMatch =
+      (includeTabContext && activeTab?.url ? findMatchingBlockRule(activeTab.url, settings.blockedWebsites) : null) ||
+      mentionedTabs.map((t) => findMatchingBlockRule(t.url, settings.blockedWebsites)).find(Boolean) ||
+      null;
+    if (blockedTabMatch) {
+      showToast(`Cannot send blocked website (${blockedTabMatch}).`);
+      return;
+    }
 
     const apiPrompt = activeQuickPrompt
       ? trimmed
         ? `${activeQuickPrompt.prompt}\n\n${trimmed}`
         : activeQuickPrompt.prompt
       : trimmed;
+
+    const promptBlockedMatch = findBlockedTokenInText(apiPrompt, settings.blockedWebsites);
+    if (promptBlockedMatch) {
+      showToast(`Prompt references blocked website (${promptBlockedMatch}).`);
+      return;
+    }
 
     const chatKey = localChatKey || sessionId || `local-${Date.now()}`;
     const nextTitle =
@@ -698,6 +1023,12 @@ export const SidePanelApp: React.FC = () => {
     if (inputRef.current) inputRef.current.style.height = "auto";
 
     dispatchToHost(apiPrompt, {
+      chatKey,
+      chatSessionId: sessionId,
+      chatNeedsFork: needsFork,
+      chatTitle: nextTitle,
+      initialMessages: nextMsgs,
+      initialTokens: totalTokens,
       tabContext: includeTabContext ? activeTab : null,
       extraTabs: extraTabsToSend,
       selectedQuote: quoteToSend,
@@ -737,11 +1068,18 @@ export const SidePanelApp: React.FC = () => {
       try {
         const tabs = await chrome.tabs.query({ currentWindow: true });
         const allWeb = tabs
-          .filter((t) => t.url && !t.url.startsWith("chrome://") && !t.url.startsWith("ardia://") && !t.url.startsWith("chrome-extension://"))
+          .filter(
+            (t) =>
+              t.url &&
+              !t.url.startsWith("chrome://") &&
+              !t.url.startsWith("ardia://") &&
+              !t.url.startsWith("chrome-extension://") &&
+              !isUrlBlocked(t.url, settings.blockedWebsites)
+          )
           .map((t) => {
             let domain = "";
             try { domain = new URL(t.url!).hostname.replace(/^www\./, ""); } catch {}
-            return { title: t.title || domain, url: t.url!, domain, favIconUrl: t.favIconUrl || "" };
+            return { id: t.id, title: t.title || domain, url: t.url!, domain, favIconUrl: t.favIconUrl || "" };
           });
         const filtered = q
           ? allWeb.filter((t) => t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q))
@@ -808,6 +1146,168 @@ export const SidePanelApp: React.FC = () => {
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
     .slice(0, 25);
 
+  const openSessionMenu = useCallback(() => {
+    const activeIdx = localChatKey ? savedSessions.findIndex((s) => s.id === localChatKey) : -1;
+    setSessionIndex(activeIdx >= 0 ? activeIdx : 0);
+    setMentionTabs(null);
+    setSlashQuery(null);
+    setSessionMenuOpen(true);
+  }, [localChatKey, savedSessions]);
+
+  useEffect(() => {
+    if (!sessionMenuOpen || !sessionListRef.current) return;
+    const item = sessionListRef.current.children[sessionIndex] as HTMLElement | undefined;
+    item?.scrollIntoView({ block: "nearest" });
+  }, [sessionMenuOpen, sessionIndex]);
+
+  const blockedRule = activeTab?.url
+    ? findMatchingBlockRule(activeTab.url, settings.blockedWebsites)
+    : null;
+  const isSiteBlocked = Boolean(blockedRule);
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const sc = settings.shortcuts;
+      if (isSiteBlocked) {
+        if (matchesShortcut(e, sc.openFullPage)) {
+          e.preventDefault();
+          e.stopPropagation();
+          chrome.runtime.sendMessage({ type: "open_fullpage", settingsTab: "blocked" });
+          window.close();
+        }
+        return;
+      }
+      if (matchesShortcut(e, sc.switchConversation)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (sessionMenuOpen) {
+          setSessionMenuOpen(false);
+          inputRef.current?.focus();
+        } else {
+          openSessionMenu();
+        }
+        return;
+      }
+      if (matchesShortcut(e, sc.newChat)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSessionMenuOpen(false);
+        resetViewToNewChat(true);
+        setTimeout(() => inputRef.current?.focus(), 0);
+        return;
+      }
+      if (matchesShortcut(e, sc.openFullPage)) {
+        e.preventDefault();
+        e.stopPropagation();
+        chrome.runtime.sendMessage({ type: "open_fullpage", chatKey: localChatKey || "" });
+        window.close();
+        return;
+      }
+      if (matchesShortcut(e, sc.capture)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsCapturing((prev) => {
+          const next = !prev;
+          chrome.runtime.sendMessage({ type: next ? "start_capture" : "cancel_capture" });
+          return next;
+        });
+        return;
+      }
+
+      if (!sessionMenuOpen) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSessionMenuOpen(false);
+        inputRef.current?.focus();
+        return;
+      }
+      if (savedSessions.length === 0) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSessionIndex((i) => (i + 1) % savedSessions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSessionIndex((i) => (i - 1 + savedSessions.length) % savedSessions.length);
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const chosen = savedSessions[sessionIndex] || savedSessions[0];
+        if (chosen) {
+          loadChatByKey(chosen.id, undefined, true);
+        }
+        setSessionMenuOpen(false);
+        inputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
+  }, [
+    isSiteBlocked,
+    loadChatByKey,
+    localChatKey,
+    openSessionMenu,
+    resetViewToNewChat,
+    savedSessions,
+    sessionIndex,
+    sessionMenuOpen,
+    settings.shortcuts,
+  ]);
+
+  if (isSiteBlocked) {
+    return (
+      <div className="app">
+        <header className="topbar">
+          <div className="session-picker-wrap">
+            <span className="session-title" style={{ paddingLeft: 6, color: "var(--text-secondary)", fontSize: 13 }}>
+              Ardia Chat
+            </span>
+          </div>
+          <div className="topbar-actions">
+            <button
+              className="icon-btn"
+              type="button"
+              title="Open full page"
+              onClick={() => {
+                chrome.runtime.sendMessage({ type: "open_fullpage", settingsTab: "blocked" });
+                window.close();
+              }}
+            >
+              <ExpandIcon />
+            </button>
+          </div>
+        </header>
+
+        <main className="chat-canvas">
+          <div className="blocked-screen">
+            <ShieldOffIcon className="blocked-shield-icon" />
+            <div className="blocked-screen-title">Blocked on {activeTab?.domain || "this website"}</div>
+            <div className="blocked-screen-sub">
+              AI Side Chat, CLI tools, Screen Capture, and Text Selection AI are completely disabled on this site.
+            </div>
+            {blockedRule && <div className="blocked-rule-badge">Rule: {blockedRule}</div>}
+            <button
+              type="button"
+              className="blocked-manage-btn"
+              onClick={() => {
+                chrome.runtime.sendMessage({ type: "open_fullpage", settingsTab: "blocked" });
+                window.close();
+              }}
+            >
+              Manage Blocked Sites
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -818,9 +1318,16 @@ export const SidePanelApp: React.FC = () => {
             title="Switch chat session"
             onClick={(e) => {
               e.stopPropagation();
-              setSessionMenuOpen((v) => !v);
+              if (sessionMenuOpen) {
+                setSessionMenuOpen(false);
+              } else {
+                openSessionMenu();
+              }
             }}
           >
+            {runningKeys.some((k) => k !== localChatKey) && (
+              <span className="session-running-dot" title="Another tab's chat is running in the background" />
+            )}
             <span className="session-title">{sessionTitle}</span>
             <ChevronDownIcon />
           </button>
@@ -828,22 +1335,27 @@ export const SidePanelApp: React.FC = () => {
           {sessionMenuOpen && (
             <div className="dropdown-menu" role="menu" onClick={(e) => e.stopPropagation()}>
               <div className="dropdown-header">Recent chats</div>
-              <div className="dropdown-list">
+              <div ref={sessionListRef} className="dropdown-list">
                 {savedSessions.length === 0 ? (
                   <div className="dropdown-empty">No recent chats yet</div>
                 ) : (
-                  savedSessions.map((s) => (
+                  savedSessions.map((s, idx) => (
                     <button
                       key={s.id}
                       type="button"
-                      className={`dropdown-item ${s.id === localChatKey ? "active" : ""}`}
+                      className={`dropdown-item ${s.id === localChatKey ? "active" : ""} ${idx === sessionIndex ? "highlighted" : ""}`}
+                      onMouseEnter={() => setSessionIndex(idx)}
                       onClick={() => {
-                        loadChatByKey(s.id);
+                        loadChatByKey(s.id, undefined, true);
                         setSessionMenuOpen(false);
+                        inputRef.current?.focus();
                       }}
                     >
                       <span>{s.title}</span>
-                      {s.pinned && <PinIcon className="pin-indicator" />}
+                      <span className="dropdown-item-right">
+                        {runningKeys.includes(s.id) && <span className="session-running-dot" title="Running" />}
+                        {s.pinned && <PinIcon className="pin-indicator" />}
+                      </span>
                     </button>
                   ))
                 )}
@@ -887,6 +1399,8 @@ export const SidePanelApp: React.FC = () => {
             onPreviewImage={openImagePreview}
             onRegenerate={handleRegenerate}
             onEditMessage={handleEditMessage}
+            isTabOpen={isTabOpen}
+            onFocusTab={focusTab}
           />
         )}
       </main>

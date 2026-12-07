@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.2] - 2026-12-07
+
+### Added
+- **Blocked Websites Filter (`*.google.com`, wildcards, globs):** Added a **Blocked Sites** tab in Settings supporting exact sites, subdomain wildcards (`*.google.com`), TLD wildcards (`*.google.*`), and general globs (`*bank*`). Completely disables AI Side Chat (replacing it with a shield lock screen), Text Selection AI, Screen Capture, `@` tab mentions, and background prompts, and installs an `ardia-guard.mjs` CLI shim + live tool abort in `opencode-host.mjs` so OpenCode cannot access or list blocked websites.
+- **Keyboard Shortcuts Tab & Conversation Switcher Navigation:** Added a **Shortcuts** tab in Settings with a link to Ardia/Extension Shortcut Settings (`chrome://extensions/shortcuts`), customizable shortcuts (**New Chat** `⌘⇧O`, **Open in Full Page** `⌘⇧E`, **Switch Conversation** `⌘J`, **Capture & Annotate Area** `⌘⇧X`), composer reference keycaps, and full keyboard navigation (`↑`/`↓`/`Enter`/`Esc`) for **Recent chats**.
+- **Per-Tab Chat Isolation & Concurrent Background Runs:** Isolated SidePanel chats per tab by default (configurable in **Settings → General → Isolate Chat per Tab**) with dedicated Native Messaging ports per run so background chats keep streaming when switching tabs and show a pulsing dot indicator.
+- **Full GFM Markdown Rendering (`marked`):** Upgraded markdown rendering across SidePanel, Full-Page, and the inline Text Selection popover with horizontally scrollable tables, task checkboxes, strikethrough, nested lists, code language tags, and strict URL/HTML escaping.
+- **Focus Open Tab & Sent Message Copy:** Added live open-tab tracking (`useOpenTabs`) with a Focus (`◎`) button on sent tab pills to switch back to open tabs, plus a **Copy** button on sent user messages and an **Auto-Close Research Tabs** toggle (`AGENT_BROWSER_SESSION` + extension tab cleanup).
+
 ## [0.2.1] - 2026-12-05
 
 ### Added

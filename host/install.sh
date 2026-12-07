@@ -10,7 +10,9 @@ HOST_PATH="$INSTALL_DIR/opencode-host.sh"
 mkdir -p "$INSTALL_DIR"
 cp "$SCRIPT_DIR/opencode-host.sh" "$INSTALL_DIR/opencode-host.sh"
 cp "$SCRIPT_DIR/opencode-host.mjs" "$INSTALL_DIR/opencode-host.mjs"
-chmod +x "$INSTALL_DIR/opencode-host.sh" "$INSTALL_DIR/opencode-host.mjs"
+cp "$SCRIPT_DIR/site-block.mjs" "$INSTALL_DIR/site-block.mjs"
+cp "$SCRIPT_DIR/ardia-guard.mjs" "$INSTALL_DIR/ardia-guard.mjs"
+chmod +x "$INSTALL_DIR/opencode-host.sh" "$INSTALL_DIR/opencode-host.mjs" "$INSTALL_DIR/ardia-guard.mjs"
 
 MANIFEST_JSON=$(cat <<EOF
 {

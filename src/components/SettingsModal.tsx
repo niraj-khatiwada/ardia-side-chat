@@ -1,6 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { AppSettings, HostStatus, ModelInfo, QuickPrompt, ThemeMode } from "../shared/types";
 import { formatModelName } from "../shared/constants";
+import {
+  DEFAULT_SHORTCUTS,
+  eventToShortcut,
+  formatShortcutKeys,
+  type ShortcutAction,
+} from "../shared/shortcuts";
+import { normalizeBlockedWebsites } from "../shared/siteBlock";
 import { ChevronDownIcon, CloseIcon, PencilIcon } from "./Icons";
 
 interface SearchableModelSelectProps {
@@ -113,6 +120,7 @@ const SearchableModelSelect: React.FC<SearchableModelSelectProps> = ({
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  initialTab?: "general" | "ai" | "shortcuts" | "blocked";
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => void;
   quickPrompts: QuickPrompt[];
@@ -127,6 +135,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
+  initialTab,
   settings,
   onSaveSettings,
   quickPrompts,
@@ -137,20 +146,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   showDeleteAll = false,
   onDeleteAllChats,
 }) => {
-  const [activeTab, setActiveTab] = useState<"general" | "ai">("general");
+  const [activeTab, setActiveTab] = useState<"general" | "ai" | "shortcuts" | "blocked">(initialTab || "general");
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [qpLabel, setQpLabel] = useState("");
   const [qpPrompt, setQpPrompt] = useState("");
   const [dragFrom, setDragFrom] = useState<number>(-1);
   const [dragOver, setDragOver] = useState<number>(-1);
+  const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(null);
+  const [blockInput, setBlockInput] = useState("");
 
   React.useEffect(() => {
     if (open) {
       setDraft(settings);
       setEditingIdx(null);
+      setRecordingAction(null);
+      setBlockInput("");
+      if (initialTab) setActiveTab(initialTab);
     }
-  }, [open, settings]);
+  }, [open, settings, initialTab]);
+
+  useEffect(() => {
+    if (!open || !recordingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingAction(null);
+        return;
+      }
+      const captured = eventToShortcut(e);
+      if (!captured) return;
+      setDraft((prev) => ({
+        ...prev,
+        shortcuts: {
+          ...prev.shortcuts,
+          [recordingAction]: captured,
+        },
+      }));
+      setRecordingAction(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, recordingAction]);
 
   if (!open) return null;
 
@@ -188,6 +226,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const next = quickPrompts.filter((_, i) => i !== idx);
     onUpdateQuickPrompts(next);
     if (editingIdx === idx) setEditingIdx(null);
+  };
+
+  const addBlockedRules = () => {
+    const added = normalizeBlockedWebsites(blockInput);
+    if (added.length === 0) return;
+    const merged = normalizeBlockedWebsites([...(draft.blockedWebsites || []), ...added]);
+    setDraft({ ...draft, blockedWebsites: merged });
+    setBlockInput("");
+  };
+
+  const removeBlockedRule = (rule: string) => {
+    setDraft({
+      ...draft,
+      blockedWebsites: (draft.blockedWebsites || []).filter((r) => r !== rule),
+    });
   };
 
   const handleDrop = (targetIdx: number) => {
@@ -245,10 +298,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           >
             AI & Prompts
           </button>
+          <button
+            type="button"
+            className={`settings-tab ${activeTab === "shortcuts" ? "active" : ""}`}
+            onClick={() => setActiveTab("shortcuts")}
+          >
+            Shortcuts
+          </button>
+          <button
+            type="button"
+            className={`settings-tab ${activeTab === "blocked" ? "active" : ""}`}
+            onClick={() => setActiveTab("blocked")}
+          >
+            Blocked Sites
+          </button>
         </div>
 
         <div className="settings-body">
-          {activeTab === "general" ? (
+          {activeTab === "general" && (
             <div className="settings-pane">
               <label className="setting-field">
                 <span className="setting-label">Theme</span>
@@ -310,6 +377,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </label>
 
+              <label className="setting-toggle">
+                <span>
+                  <span className="setting-label">Auto-Close Research Tabs</span>
+                  <span className="setting-hint">Automatically close background tabs opened by ardia browse when done</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={draft.autoCloseBrowseTabs !== false}
+                  onChange={(e) => setDraft({ ...draft, autoCloseBrowseTabs: e.target.checked })}
+                />
+              </label>
+
+              <label className="setting-toggle">
+                <span>
+                  <span className="setting-label">Isolate Chat per Tab</span>
+                  <span className="setting-hint">Keep a separate conversation for each tab while replies run in the background</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={draft.isolateChatPerTab !== false}
+                  onChange={(e) => setDraft({ ...draft, isolateChatPerTab: e.target.checked })}
+                />
+              </label>
+
               {showDeleteAll && onDeleteAllChats && (
                 <div className="danger-zone">
                   <button
@@ -327,7 +418,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
             </div>
-          ) : (
+          )}
+
+          {activeTab === "ai" && (
             <div className="settings-pane">
               <div className="setting-field">
                 <span className="setting-label">Default Model (Chat)</span>
@@ -482,6 +575,194 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button className="mini-add-btn" type="button" onClick={() => openEditor(-1)}>
                     + Add Quick Prompt
                   </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeTab === "shortcuts" && (
+            <div className="settings-pane">
+              <div className="shortcut-section">
+                <div className="shortcut-section-header">
+                  <span className="setting-label">Browser Shortcut (Managed by Ardia)</span>
+                </div>
+                <div className="shortcut-row">
+                  <div className="shortcut-meta">
+                    <div className="shortcut-name">Open Side Panel</div>
+                    <div className="shortcut-desc">
+                      Ardia controls this global shortcut in Extension Shortcuts or Ardia Settings.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="shortcut-link-btn"
+                    onClick={() => {
+                      chrome.tabs.create({ url: "chrome://extensions/shortcuts" }).catch(() => {});
+                    }}
+                  >
+                    Open Shortcut Settings
+                  </button>
+                </div>
+              </div>
+
+              <div className="shortcut-section">
+                <div className="shortcut-section-header">
+                  <span className="setting-label">App Shortcuts</span>
+                  <button
+                    type="button"
+                    className="shortcut-reset-btn"
+                    onClick={() => {
+                      setRecordingAction(null);
+                      setDraft({ ...draft, shortcuts: { ...DEFAULT_SHORTCUTS } });
+                    }}
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
+                {(
+                  [
+                    {
+                      action: "newChat" as const,
+                      label: "New Chat",
+                      desc: "Start a fresh conversation in SidePanel or Full-Page",
+                    },
+                    {
+                      action: "openFullPage" as const,
+                      label: "Open in Full Page",
+                      desc: "Expand the current SidePanel chat into a full workspace tab",
+                    },
+                    {
+                      action: "switchConversation" as const,
+                      label: "Switch Conversation",
+                      desc: "Toggle recent chats (↑ / ↓ / Enter) or focus chat search",
+                    },
+                    {
+                      action: "capture" as const,
+                      label: "Capture & Annotate Area",
+                      desc: "Start or cancel region capture on the active webpage",
+                    },
+                  ]
+                ).map((item) => {
+                  const isRec = recordingAction === item.action;
+                  const keys = formatShortcutKeys(draft.shortcuts?.[item.action] || DEFAULT_SHORTCUTS[item.action]);
+                  return (
+                    <div key={item.action} className="shortcut-row">
+                      <div className="shortcut-meta">
+                        <div className="shortcut-name">{item.label}</div>
+                        <div className="shortcut-desc">{item.desc}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`shortcut-record-btn ${isRec ? "recording" : ""}`}
+                        title={isRec ? "Press modifier + key (Esc to cancel)" : "Click to change shortcut"}
+                        onClick={() => setRecordingAction(isRec ? null : item.action)}
+                      >
+                        {isRec ? (
+                          <span>Press shortcut…</span>
+                        ) : (
+                          <span className="shortcut-kbd-group">
+                            {keys.map((k, idx) => (
+                              <kbd key={idx} className="shortcut-kbd">{k}</kbd>
+                            ))}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="shortcut-section">
+                <div className="shortcut-section-header">
+                  <span className="setting-label">Composer & Capture Reference</span>
+                </div>
+                {(
+                  [
+                    { name: "Send / New Line", desc: "Send message or insert a line break", keys: ["Return", "⇧ Return"] },
+                    { name: "Quick Prompts", desc: "Insert a saved prompt template at start", keys: ["/", "↑ ↓", "Return"] },
+                    { name: "Attach Open Tabs", desc: "Attach specific open tabs or @all", keys: ["@", "↑ ↓", "Return"] },
+                    { name: "Paste Image", desc: "Attach an image from your clipboard", keys: ["⌘", "V"] },
+                    { name: "Capture Overlay Tools", desc: "Pen, Arrow, Line, Rect, Circle · Undo · Attach", keys: ["P A L R C", "⌘ Z", "Return"] },
+                  ]
+                ).map((ref) => (
+                  <div key={ref.name} className="shortcut-row">
+                    <div className="shortcut-meta">
+                      <div className="shortcut-name">{ref.name}</div>
+                      <div className="shortcut-desc">{ref.desc}</div>
+                    </div>
+                    <span className="shortcut-kbd-group">
+                      {ref.keys.map((k, idx) => (
+                        <kbd key={idx} className="shortcut-kbd muted">{k}</kbd>
+                      ))}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {activeTab === "blocked" && (
+            <div className="settings-pane">
+              <div className="setting-field">
+                <span className="setting-label">Block the Website</span>
+                <span className="setting-hint">
+                  Completely disables AI Chat, CLI access, Screen Capture, and Text Selection AI on matching sites.
+                  Supports wildcards like <code>*.google.com</code> (blocks <code>drive.google.com</code>,{" "}
+                  <code>maps.google.com</code>, etc.) or <code>*bank*</code>.
+                </span>
+                <div className="block-add-row">
+                  <input
+                    className="setting-input"
+                    type="text"
+                    placeholder="e.g. *.google.com or chase.com"
+                    value={blockInput}
+                    onChange={(e) => setBlockInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addBlockedRules();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="primary-btn block-add-btn"
+                    disabled={!blockInput.trim()}
+                    onClick={addBlockedRules}
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
+
+              <div className="blocked-list">
+                {(draft.blockedWebsites || []).length === 0 ? (
+                  <div className="blocked-empty">
+                    No blocked websites yet. Add a domain or wildcard above, then click Save.
+                  </div>
+                ) : (
+                  (draft.blockedWebsites || []).map((rule) => (
+                    <div key={rule} className="blocked-item">
+                      <div className="blocked-item-meta">
+                        <span className="blocked-item-rule">{rule}</span>
+                        <span className="blocked-item-kind">
+                          {rule.startsWith("*.")
+                            ? "Domain & all subdomains"
+                            : rule.includes("*") || rule.includes("?")
+                              ? "Wildcard pattern"
+                              : "Exact site"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="pill-close"
+                        title={`Remove ${rule}`}
+                        onClick={() => removeBlockedRule(rule)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))
                 )}
               </div>
             </div>

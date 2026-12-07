@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import type { ChatMessage, TabContext, WorkStep } from "../shared/types";
 import { CHECK_SVG, COPY_SVG, renderMarkdown } from "../shared/markdown";
-import { CheckIcon, ChevronRightIcon, CopyIcon, PencilIcon, RefreshIcon } from "./Icons";
+import { CheckIcon, ChevronRightIcon, CopyIcon, FocusTabIcon, PencilIcon, RefreshIcon } from "./Icons";
 
 interface WorkGroupViewProps {
   summary: string;
@@ -76,6 +76,8 @@ interface ChatMessagesProps {
   onPreviewImage?: (src: string, name?: string) => void;
   onRegenerate?: (assistantMsgIndex: number) => void;
   onEditMessage?: (userMsgIndex: number, newText: string) => void;
+  isTabOpen?: (tab: TabContext) => boolean;
+  onFocusTab?: (tab: TabContext) => boolean | void;
 }
 
 export const ChatMessages: React.FC<ChatMessagesProps> = ({
@@ -86,6 +88,8 @@ export const ChatMessages: React.FC<ChatMessagesProps> = ({
   onPreviewImage,
   onRegenerate,
   onEditMessage,
+  isTabOpen,
+  onFocusTab,
 }) => {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
@@ -127,19 +131,41 @@ export const ChatMessages: React.FC<ChatMessagesProps> = ({
                 <>
                   {attachedTabs.length > 0 && (
                     <div className="msg-sent-tabs">
-                      {attachedTabs.slice(0, 2).map((t) => (
-                        <a
-                          key={t.url}
-                          className="msg-sent-tab-pill"
-                          href={t.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          title={t.title || t.url}
-                        >
-                          {t.favIconUrl && <img src={t.favIconUrl} alt="" />}
-                          <span>{t.title || t.domain}</span>
-                        </a>
-                      ))}
+                      {attachedTabs.slice(0, 2).map((t) => {
+                        const open = Boolean(isTabOpen?.(t));
+                        return (
+                          <div key={t.url} className="msg-sent-tab-group">
+                            {open && onFocusTab && (
+                              <button
+                                type="button"
+                                className="msg-sent-tab-focus"
+                                title={`Focus open tab: ${t.title || t.domain}`}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  onFocusTab(t);
+                                }}
+                              >
+                                <FocusTabIcon />
+                              </button>
+                            )}
+                            <a
+                              className="msg-sent-tab-pill"
+                              href={t.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              title={open ? `Focus open tab: ${t.title || t.url}` : (t.title || t.url)}
+                              onClick={(e) => {
+                                if (open && onFocusTab && onFocusTab(t)) {
+                                  e.preventDefault();
+                                }
+                              }}
+                            >
+                              {t.favIconUrl && <img src={t.favIconUrl} alt="" />}
+                              <span>{t.title || t.domain}</span>
+                            </a>
+                          </div>
+                        );
+                      })}
                       {attachedTabs.length > 2 && (
                         <span className="msg-sent-tab-pill" title={attachedTabs.slice(2).map((t) => t.title).join("\n")}>
                           +{attachedTabs.length - 2} tabs
@@ -209,8 +235,21 @@ export const ChatMessages: React.FC<ChatMessagesProps> = ({
                         )}
                         {m.text}
                       </div>
-                      {onEditMessage && !isStreaming && (
-                        <div className="msg-actions">
+                      <div className="msg-actions">
+                        <button
+                          type="button"
+                          className="msg-copy-btn"
+                          title={copiedIdx === idx ? "Copied" : "Copy message"}
+                          onClick={() => {
+                            navigator.clipboard.writeText(m.text || "").then(() => {
+                              setCopiedIdx(idx);
+                              setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1400);
+                            });
+                          }}
+                        >
+                          {copiedIdx === idx ? <CheckIcon /> : <CopyIcon />}
+                        </button>
+                        {onEditMessage && !isStreaming && (
                           <button
                             type="button"
                             className="msg-copy-btn"
@@ -222,8 +261,8 @@ export const ChatMessages: React.FC<ChatMessagesProps> = ({
                           >
                             <PencilIcon />
                           </button>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </>
                   )}
                 </>

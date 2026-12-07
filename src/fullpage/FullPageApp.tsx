@@ -4,9 +4,13 @@ import {
   DEFAULT_QUICK_PROMPTS,
   DEFAULT_SETTINGS,
   HOST_NAME,
+  mergeAppSettings,
   migrateDefaultQuickPrompts,
 } from "../shared/constants";
+import { matchesShortcut } from "../shared/shortcuts";
+import { findBlockedTokenInText } from "../shared/siteBlock";
 import { createTextStreamer, type TextStreamer } from "../shared/stream";
+import { useOpenTabs } from "../shared/useOpenTabs";
 import type {
   AppSettings,
   AttachmentItem,
@@ -32,6 +36,7 @@ import { ImageLightbox } from "../components/ImageLightbox";
 import { SettingsModal } from "../components/SettingsModal";
 
 export const FullPageApp: React.FC = () => {
+  const { isTabOpen, focusTab } = useOpenTabs();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[]>(DEFAULT_QUICK_PROMPTS);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -51,6 +56,7 @@ export const FullPageApp: React.FC = () => {
   const [openRowMenu, setOpenRowMenu] = useState<string | null>(null);
   const [refsOpen, setRefsOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<"general" | "ai" | "shortcuts" | "blocked">("general");
   const [previewImg, setPreviewImg] = useState<{ src: string; name: string } | null>(null);
 
   const [prompt, setPrompt] = useState("");
@@ -62,6 +68,21 @@ export const FullPageApp: React.FC = () => {
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [liveWork, setLiveWork] = useState<{ summary: string; steps: WorkStep[] } | null>(null);
 
+  const activeTurnIdRef = useRef<string | null>(null);
+  const endActiveTurn = useCallback(() => {
+    const tid = activeTurnIdRef.current;
+    if (tid) {
+      activeTurnIdRef.current = null;
+      chrome.runtime.sendMessage({ type: "agent_turn_end", turnId: tid }, () => { void chrome.runtime.lastError; });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isStreaming) endActiveTurn();
+  }, [isStreaming, endActiveTurn]);
+
+  useEffect(() => () => endActiveTurn(), [endActiveTurn]);
+
   const portRef = useRef<chrome.runtime.Port | null>(null);
   const streamerRef = useRef<TextStreamer | null>(null);
   const accTextRef = useRef("");
@@ -69,6 +90,7 @@ export const FullPageApp: React.FC = () => {
   const canvasRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const stateRef = useRef({ currentKey, sessionId, needsFork, chatTitle, messages, totalTokens, chatHistory, settings });
   stateRef.current = { currentKey, sessionId, needsFork, chatTitle, messages, totalTokens, chatHistory, settings };
@@ -259,7 +281,7 @@ export const FullPageApp: React.FC = () => {
     chrome.storage.local.get(
       ["chatHistory", "selectedModel", "selectedEffort", "settings", "quickPrompts", "lastChatKey"],
       (res) => {
-        const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...((res.settings as Partial<AppSettings>) || {}) };
+        const mergedSettings: AppSettings = mergeAppSettings(res.settings as Partial<AppSettings>);
         setSettings(mergedSettings);
         applyTheme(mergedSettings.theme);
         if (Array.isArray(res.quickPrompts) && res.quickPrompts.length > 0) {
@@ -276,10 +298,16 @@ export const FullPageApp: React.FC = () => {
         const hist = (res.chatHistory as Record<string, ChatEntry>) || {};
         setChatHistory(hist);
 
-        const paramKey = new URLSearchParams(location.search).get("chat");
+        const params = new URLSearchParams(location.search);
+        const paramKey = params.get("chat");
         const initKey = (paramKey && hist[paramKey] ? paramKey : null) || (res.lastChatKey as string);
         if (initKey && hist[initKey]) {
           loadChat(initKey, hist);
+        }
+        const paramSettings = params.get("settings");
+        if (paramSettings === "blocked" || paramSettings === "shortcuts" || paramSettings === "ai" || paramSettings === "general") {
+          setSettingsInitialTab(paramSettings);
+          setSettingsOpen(true);
         }
       }
     );
@@ -312,6 +340,24 @@ export const FullPageApp: React.FC = () => {
     workRef.current = { startedAt, steps: [], timer };
     setLiveWork({ summary: "Working · 0s", steps: [] });
 
+    const turnId = `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    endActiveTurn();
+    activeTurnIdRef.current = turnId;
+    const keepOpenedTabs =
+      /\b(open|launch|go to|navigate to|pull up)\b.*\b(tab|page|site|url|link|https?:|\.com|\.org|\.io|\.dev)\b|\bopen\s+(https?:|www\.|[a-z0-9-]+\.[a-z]{2,})/i.test(
+        apiPrompt
+      );
+    chrome.runtime.sendMessage(
+      {
+        type: "agent_turn_start",
+        turnId,
+        autoClose: settings.autoCloseBrowseTabs !== false,
+        attachedTabIds: [],
+        keepOpenedTabs,
+      },
+      () => { void chrome.runtime.lastError; }
+    );
+
     const modelWithEffort = selectedModel && selectedEffort ? `${selectedModel}#${selectedEffort}` : selectedModel;
     portRef.current.postMessage({
       type: "send_message",
@@ -321,6 +367,8 @@ export const FullPageApp: React.FC = () => {
       prompt: apiPrompt,
       files,
       autoApprove: true,
+      autoCloseBrowseTabs: settings.autoCloseBrowseTabs !== false,
+      blockedWebsites: settings.blockedWebsites || [],
       agent: settings.agent,
       cwd: settings.cwd,
     });
@@ -361,6 +409,12 @@ export const FullPageApp: React.FC = () => {
         ? `${activeQuickPrompt.prompt}\n\n${trimmed}`
         : activeQuickPrompt.prompt
       : trimmed;
+
+    const blockedHit = findBlockedTokenInText(apiPrompt, settings.blockedWebsites);
+    if (blockedHit) {
+      window.alert(`Cannot run prompt: references blocked website (${blockedHit}).`);
+      return;
+    }
 
     const key = currentKey || sessionId || `local-${Date.now()}`;
     const nextTitle =
@@ -419,6 +473,28 @@ export const FullPageApp: React.FC = () => {
     .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.updatedAt || 0) - (a.updatedAt || 0))
     .filter((e) => !historyQuery.trim() || (e.title || "").toLowerCase().includes(historyQuery.trim().toLowerCase()));
 
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (settingsOpen) return;
+      const sc = settings.shortcuts;
+      if (matchesShortcut(e, sc.newChat)) {
+        e.preventDefault();
+        e.stopPropagation();
+        startNewChat();
+        setTimeout(() => inputRef.current?.focus(), 0);
+        return;
+      }
+      if (matchesShortcut(e, sc.switchConversation)) {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
+  }, [settingsOpen, settings.shortcuts]);
+
   return (
     <div className={`workspace ${refsOpen ? "" : "refs-collapsed"}`}>
       <aside className="sidebar">
@@ -439,11 +515,22 @@ export const FullPageApp: React.FC = () => {
 
         <div className="sidebar-search-wrap">
           <input
+            ref={searchInputRef}
             className="sidebar-search"
             type="text"
             placeholder="Search chats..."
             value={historyQuery}
             onChange={(e) => setHistoryQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && historyEntries.length > 0) {
+                e.preventDefault();
+                loadChat(historyEntries[0].key);
+                inputRef.current?.focus();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                inputRef.current?.focus();
+              }
+            }}
           />
         </div>
 
@@ -556,6 +643,8 @@ export const FullPageApp: React.FC = () => {
               onPreviewImage={(src, name) => setPreviewImg({ src, name: name || "Preview" })}
               onRegenerate={handleRegenerate}
               onEditMessage={handleEditMessage}
+              isTabOpen={isTabOpen}
+              onFocusTab={focusTab}
             />
           )}
         </section>
@@ -736,15 +825,28 @@ export const FullPageApp: React.FC = () => {
             {tabsMap.size === 0 ? (
               <div className="empty-muted">No tabs or links in this chat</div>
             ) : (
-              Array.from(tabsMap.values()).map((t) => (
-                <a key={t.url} className="ref-tab-card" href={t.url} target="_blank" rel="noreferrer">
-                  {t.favIconUrl && <img className="ref-tab-icon" src={t.favIconUrl} alt="" />}
-                  <div className="ref-tab-meta">
-                    <div className="ref-tab-title">{t.title || t.domain}</div>
-                    <div className="ref-tab-url">{t.domain || t.url}</div>
-                  </div>
-                </a>
-              ))
+              Array.from(tabsMap.values()).map((t) => {
+                const open = isTabOpen(t);
+                return (
+                  <a
+                    key={t.url}
+                    className="ref-tab-card"
+                    href={t.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={open ? `Focus open tab: ${t.title || t.url}` : (t.title || t.url)}
+                    onClick={(e) => {
+                      if (open && focusTab(t)) e.preventDefault();
+                    }}
+                  >
+                    {t.favIconUrl && <img className="ref-tab-icon" src={t.favIconUrl} alt="" />}
+                    <div className="ref-tab-meta">
+                      <div className="ref-tab-title">{t.title || t.domain}</div>
+                      <div className="ref-tab-url">{t.domain || t.url}</div>
+                    </div>
+                  </a>
+                );
+              })
             )}
           </div>
         </div>
@@ -827,7 +929,11 @@ export const FullPageApp: React.FC = () => {
 
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        initialTab={settingsInitialTab}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsInitialTab("general");
+        }}
         settings={settings}
         onSaveSettings={(next) => {
           setSettings(next);
