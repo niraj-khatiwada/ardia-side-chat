@@ -49,6 +49,7 @@ import { ChatMessages } from "../components/ChatMessages";
 import {
   CaptureIcon,
   ChevronDownIcon,
+  CloseIcon,
   ComposeIcon,
   ExpandIcon,
   PinIcon,
@@ -1344,6 +1345,18 @@ export const SidePanelApp: React.FC = () => {
             >
               <ExpandIcon />
             </button>
+            <button
+              className="icon-btn"
+              type="button"
+              title="Close panel"
+              onClick={() => {
+                chrome.runtime.sendMessage({ type: "close_side_panel" }, () => {
+                  void chrome.runtime.lastError;
+                });
+              }}
+            >
+              <CloseIcon />
+            </button>
           </div>
         </header>
 
@@ -1441,6 +1454,18 @@ export const SidePanelApp: React.FC = () => {
             }}
           >
             <ExpandIcon />
+          </button>
+          <button
+            className="icon-btn"
+            type="button"
+            title="Close panel"
+            onClick={() => {
+              chrome.runtime.sendMessage({ type: "close_side_panel" }, () => {
+                void chrome.runtime.lastError;
+              });
+            }}
+          >
+            <CloseIcon />
           </button>
         </div>
       </header>

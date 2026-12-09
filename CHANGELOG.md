@@ -14,6 +14,7 @@
 - **New Logo:** Replaced the generic sparkle with a transparent "Bubble Spark" mark — blue gradient chat bubble with a white spark — shipped as SVG plus 16/32/48/128 PNG icons declared in the manifest for crisp toolbar rendering.
 - **README Rewrite:** Docs now describe both browser groups (capability table, dynamic detection, per-group setup/limitations) instead of Ardia-only setup.
 - **Settings Status Pill Fix:** Replaced the two always-visible readiness pills with a single "CLI is not available" pill shown only when a relevant CLI is missing (red when chat-affecting, neutral in non-Ardia browsers), and fixed the Settings header layout in Full-Page (missing flex rules made the close button wrap below the pills).
+- **Panel Close Button:** Added a ✕ button at the end of the side-panel header (normal and blocked-site views) that closes the panel via `chrome.sidePanel.close({windowId})`, with tabId and legacy global-disable fallbacks for older Chromium forks.
 
 ## [0.2.2] - 2026-12-07
 

@@ -212,6 +212,48 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     return;
   }
+  if (msg?.type === "close_side_panel") {
+    void (async () => {
+      try {
+        const currentWindow = await chrome.windows.getCurrent().catch(() => undefined);
+        const [activeTab] =
+          currentWindow?.id != null
+            ? await chrome.tabs.query({ active: true, windowId: currentWindow.id })
+            : await chrome.tabs.query({ active: true, currentWindow: true });
+        const windowId = sender?.tab?.windowId ?? currentWindow?.id ?? activeTab?.windowId;
+        const tabId = sender?.tab?.id ?? activeTab?.id;
+
+        // Preferred: sidePanel.close() (Chromium 141+). Our panel is global, so
+        // close by window; fall back to tabId, then to the legacy global
+        // disable trick for older Chromium forks without close().
+        const sidePanel = chrome.sidePanel as unknown as {
+          close?: (options: { windowId?: number; tabId?: number }) => Promise<void>;
+        };
+        let closed = false;
+        if (typeof sidePanel.close === "function") {
+          if (windowId != null) {
+            try {
+              await sidePanel.close({ windowId });
+              closed = true;
+            } catch {}
+          }
+          if (!closed && tabId != null) {
+            try {
+              await sidePanel.close({ tabId });
+              closed = true;
+            } catch {}
+          }
+        }
+        if (!closed) {
+          await chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
+          setTimeout(() => {
+            void chrome.sidePanel.setOptions({ enabled: true }).catch(() => {});
+          }, 350);
+        }
+      } catch {}
+    })();
+    return;
+  }
   if (msg?.type === "preview_image" && typeof msg.src === "string") {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const tabId = tabs[0]?.id;
