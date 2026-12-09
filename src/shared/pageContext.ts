@@ -1,4 +1,4 @@
-import type { PageContextData, TabContext, TabLink } from "./types";
+import type { ChatMessage, PageContextData, TabContext, TabLink } from "./types";
 
 /**
  * Readable page-context extraction for the non-ardia group: lets the agent read
@@ -18,12 +18,62 @@ export const PAGE_CONTEXT_MAX_LINKS = 50;
 export function extractPageContextInPage(): PageContextData {
   const maxChars = 12000;
   const maxLinks = 50;
+  const truncatedMarker = "\n\n[… middle omitted …]\n\n";
+
+  const noiseSelector = "nav, header, footer, aside, form";
+  const isNoise = (el: Element): boolean => {
+    try {
+      if ((el as HTMLElement).closest(noiseSelector)) return true;
+      const role = el.getAttribute("role");
+      return role === "navigation" || role === "banner" || role === "contentinfo";
+    } catch {
+      return false;
+    }
+  };
+
+  const collectBlockText = (root: ParentNode): string => {
+    const parts: string[] = [];
+    try {
+      root
+        .querySelectorAll("p, li, h1, h2, h3, h4, h5, h6, td, th, pre, blockquote, dt, dd")
+        .forEach((el) => {
+          if (isNoise(el)) return;
+          // Nested list items: an ancestor <li> already includes this text.
+          if (el.tagName === "LI" && el.parentElement?.closest("li")) return;
+          const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
+          if (t.length >= 2) parts.push(t);
+        });
+    } catch {
+      return "";
+    }
+    return parts.join("\n\n");
+  };
+
+  const rootText = (root: ParentNode): string => {
+    const blocked = collectBlockText(root);
+    if (blocked.length >= 200) return blocked;
+    try {
+      const raw = (root as HTMLElement).innerText || "";
+      return raw.replace(/[ \t\f\v]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+    } catch {
+      return blocked;
+    }
+  };
+
+  // Prefer the main content region; fall back to whole body.
   let text = "";
   try {
-    text = (document.body?.innerText || "")
-      .replace(/[ \t\f\v]+/g, " ")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
+    const candidates: Element[] = [];
+    document.querySelectorAll("main, article").forEach((el) => candidates.push(el));
+    for (const c of candidates) {
+      const t = rootText(c);
+      if (t.length > text.length) text = t;
+      if (text.length >= 200) break;
+    }
+    if (text.length < 200) {
+      const bodyText = rootText(document.body || document.documentElement);
+      if (bodyText.length > text.length) text = bodyText;
+    }
   } catch {
     text = "";
   }
@@ -34,13 +84,22 @@ export function extractPageContextInPage(): PageContextData {
       text = "";
     }
   }
-  if (text.length > maxChars) text = text.slice(0, maxChars);
+
+  // Head + tail truncation: conclusions often live at the end of a page.
+  let truncated = false;
+  if (text.length > maxChars) {
+    truncated = true;
+    const tailChars = 3800;
+    const headChars = maxChars - tailChars - truncatedMarker.length;
+    text = text.slice(0, headChars) + truncatedMarker + text.slice(text.length - tailChars);
+  }
 
   const links: TabLink[] = [];
   try {
     const seen = new Set<string>();
     document.querySelectorAll("a[href]").forEach((a) => {
       if (links.length >= maxLinks) return;
+      if (isNoise(a)) return;
       const href = (a as HTMLAnchorElement).href || "";
       if (!/^https?:\/\//i.test(href) || seen.has(href)) return;
       seen.add(href);
@@ -53,7 +112,7 @@ export function extractPageContextInPage(): PageContextData {
   } catch {
     // Links are best-effort context; text above is the important part.
   }
-  return { title: document.title || "", url: location.href || "", text, links };
+  return { title: document.title || "", url: location.href || "", text, links, truncated };
 }
 
 function normalizePageContext(raw: unknown): PageContextData | null {
@@ -74,6 +133,7 @@ function normalizePageContext(raw: unknown): PageContextData | null {
     url: typeof r.url === "string" ? r.url : "",
     text: r.text.slice(0, PAGE_CONTEXT_MAX_CHARS),
     links,
+    truncated: r.truncated === true,
   };
 }
 
@@ -106,6 +166,21 @@ export function withPageContext(tab: TabContext, pc: PageContextData): TabContex
     ...tab,
     content: pc.text,
     links: pc.links,
-    contentTruncated: pc.text.length >= PAGE_CONTEXT_MAX_CHARS,
+    contentTruncated: pc.truncated ?? pc.text.length >= PAGE_CONTEXT_MAX_CHARS,
   };
+}
+
+/**
+ * True when this chat already sent captured content for the given URL in an
+ * earlier user message. The OpenCode session retains that context, so
+ * re-fetching/re-sending the same page every turn only burns tokens.
+ */
+export function hasCapturedContentForUrl(messages: ChatMessage[], url: string): boolean {
+  if (!url) return false;
+  return messages.some(
+    (m) =>
+      m.role === "user" &&
+      ((m.tabContext?.url === url && !!m.tabContext.content) ||
+        (m.extraTabs || []).some((t) => t.url === url && !!t.content))
+  );
 }

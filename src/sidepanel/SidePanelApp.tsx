@@ -8,7 +8,7 @@ import {
   migrateDefaultQuickPrompts,
 } from "../shared/constants";
 import { normalizeBrowserGroup, resolveBrowserGroupHint } from "../shared/browserGroup";
-import { fetchPageContext, withPageContext } from "../shared/pageContext";
+import { fetchPageContext, hasCapturedContentForUrl, withPageContext } from "../shared/pageContext";
 import { matchesShortcut } from "../shared/shortcuts";
 import { findBlockedTokenInText, findMatchingBlockRule, isUrlBlocked } from "../shared/siteBlock";
 import { createTextStreamer, type TextStreamer } from "../shared/stream";
@@ -1045,13 +1045,20 @@ export const SidePanelApp: React.FC = () => {
     let tabContext: TabContext | null = includeTabContext && activeTab ? { ...activeTab } : null;
     let extraTabsToSend = mentionedSnapshot;
     if (browserGroupRef.current !== "ardia") {
-      if (tabContext?.id != null && !isUrlBlocked(tabContext.url, blockedWebsites)) {
+      // Once per tab per chat: the session already retains earlier captures,
+      // so re-sending the same page every turn only burns tokens.
+      if (
+        tabContext?.id != null &&
+        !isUrlBlocked(tabContext.url, blockedWebsites) &&
+        !hasCapturedContentForUrl(messages, tabContext.url)
+      ) {
         const pc = await fetchPageContext(tabContext.id);
         if (pc) tabContext = withPageContext(tabContext, pc);
       }
       extraTabsToSend = await Promise.all(
         mentionedSnapshot.map(async (t) => {
           if (t.id == null || isUrlBlocked(t.url, blockedWebsites)) return t;
+          if (hasCapturedContentForUrl(messages, t.url)) return t;
           const pc = await fetchPageContext(t.id);
           return pc ? withPageContext(t, pc) : t;
         })

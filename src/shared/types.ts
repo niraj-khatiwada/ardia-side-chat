@@ -52,6 +52,7 @@ export interface PageContextData {
   url: string;
   text: string;
   links: TabLink[];
+  truncated?: boolean;
 }
 
 export interface TabContext {

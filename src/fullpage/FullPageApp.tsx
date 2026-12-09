@@ -8,7 +8,7 @@ import {
   migrateDefaultQuickPrompts,
 } from "../shared/constants";
 import { normalizeBrowserGroup, resolveBrowserGroupHint } from "../shared/browserGroup";
-import { fetchPageContext, withPageContext } from "../shared/pageContext";
+import { fetchPageContext, hasCapturedContentForUrl, withPageContext } from "../shared/pageContext";
 import { matchesShortcut } from "../shared/shortcuts";
 import { findBlockedTokenInText, isUrlBlocked } from "../shared/siteBlock";
 import { createTextStreamer, type TextStreamer } from "../shared/stream";
@@ -484,7 +484,9 @@ export const FullPageApp: React.FC = () => {
             domain,
             favIconUrl: at.favIconUrl,
           };
-          const pc = await fetchPageContext(at.id);
+          const pc = hasCapturedContentForUrl(messages, base.url)
+            ? null
+            : await fetchPageContext(at.id);
           tabContext = pc ? withPageContext(base, pc) : base;
         }
       } catch {
