@@ -36,7 +36,7 @@ if (blockedRules.length === 0) {
 
 function deny(rule, detail = "") {
   process.stderr.write(
-    `Error: Blocked website access denied by Ardia Chat settings (rule: ${rule})${detail ? ` — ${detail}` : ""}\n`
+    `Error: Blocked website access denied by Chat settings (rule: ${rule})${detail ? ` — ${detail}` : ""}\n`
   );
   process.exit(1);
 }

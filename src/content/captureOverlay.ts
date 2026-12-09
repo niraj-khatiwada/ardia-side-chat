@@ -1,4 +1,4 @@
-// Iris-inspired Capture & Annotation Overlay for Ardia Chat (Shadow DOM + Native Canvas)
+// Iris-inspired Capture & Annotation Overlay for Chat (Shadow DOM + Native Canvas)
 
 type Point = { x: number; y: number };
 type Rect = { x: number; y: number; width: number; height: number };
@@ -211,7 +211,7 @@ export function openCaptureOverlay(imageDataUrl: string): void {
       <button class="t-btn" data-action="cancel" title="Cancel (Esc)">
         <svg viewBox="0 0 20 20" fill="none"><path d="M5.5 5.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       </button>
-      <button class="attach-btn" data-action="attach" title="Attach to Ardia Chat (Enter)">
+      <button class="attach-btn" data-action="attach" title="Attach to Chat (Enter)">
         <svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Attach</span>
       </button>

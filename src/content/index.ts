@@ -1,6 +1,7 @@
 import { isUrlBlocked, normalizeBlockedWebsites } from "../shared/siteBlock";
 import { closeCaptureOverlay, openCaptureOverlay } from "./captureOverlay";
 import { openPageImageLightbox } from "./imageLightbox";
+import { extractPageContextInPage } from "../shared/pageContext";
 import { installSelectionPopover } from "./selectionPopover";
 
 declare global {
@@ -57,6 +58,12 @@ if (!window.__ardiaContentInstalled) {
     if (msg?.type === "set_agent_tab_guard" && msg.enabled) {
       enableAgentGuard();
       sendResponse({ ok: true });
+    } else if (msg?.type === "get_page_context") {
+      if (isUrlBlocked(location.href, blockedWebsites)) {
+        sendResponse({ ok: false, blocked: true });
+        return;
+      }
+      sendResponse({ ok: true, ...extractPageContextInPage() });
     } else if (msg?.type === "open_capture_overlay" && typeof msg.imageDataUrl === "string") {
       if (isUrlBlocked(location.href, blockedWebsites)) {
         closeCaptureOverlay();

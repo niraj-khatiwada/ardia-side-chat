@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +12,7 @@ const OPENCODE_BIN = process.env.OPENCODE_BIN || path.join(HOME, ".opencode", "b
 const DEFAULT_WORKSPACE_DIR = path.join(HOME, "ardia-side-chat");
 const DEFAULT_AGENTS_MD = `# Ardia Side Chat Agent Instructions
 
-You are running inside the **Ardia Side Chat** browser side panel.
+You are running inside the **Chat** browser side panel.
 - When reading public web pages, prefer \`webfetch\` or \`ardia browse read <url> --fast\` (which avoid opening browser tabs).
 - When reading links from the user's current page (especially logged-in consoles or docs), do **NOT** click \`target="_blank"\` links on the user's tab with \`ardia browse click\` (that spawns foreground tabs and steals focus). Instead, inspect link URLs with \`ardia browse links\` or \`ardia browse snapshot\` and read them with \`ardia browse read-urls <url...>\` (same-site, uses logins, zero new tabs) or \`ardia browse read <url...>\` (auto-closing background tabs).
 - Never steal focus from the user's active tab: do not pass \`--show\` to \`ardia browse tab\` and do not pass \`--activate\` to \`ardia tabs open\` unless the user explicitly asks to switch tabs.
@@ -30,6 +30,68 @@ function ensureWorkspaceDir(dirPath) {
 }
 
 const WORKSPACE_DIR = ensureWorkspaceDir(DEFAULT_WORKSPACE_DIR);
+
+/**
+ * Binary browser grouping: "ardia" vs "non-ardia" (any other Chromium browser).
+ * The extension sends a hint; the host confirms it from its parent process
+ * (this host is spawned by the browser itself). No per-browser branches exist
+ * beyond this single ardia/non-ardia split. Safe default is "non-ardia", so
+ * Ardia CLI instructions are never injected into another browser by accident.
+ * ARDIA_SIDE_CHAT_BROWSER_GROUP env override exists for testing/diagnostics.
+ */
+function normalizeBrowserGroup(value) {
+  return value === "ardia" || value === "non-ardia" ? value : null;
+}
+
+function detectParentBrowserGroup() {
+  try {
+    const ppid = process.ppid;
+    if (!ppid) return null;
+    const out = execFileSync("ps", ["-o", "comm=", "-p", String(ppid)], {
+      encoding: "utf8",
+      timeout: 2000,
+    }).trim();
+    if (!out) return null;
+    return /ardia/i.test(path.basename(out)) ? "ardia" : "non-ardia";
+  } catch {
+    return null;
+  }
+}
+
+const PARENT_BROWSER_GROUP = detectParentBrowserGroup();
+
+function resolveBrowserGroup(hint) {
+  return (
+    normalizeBrowserGroup(process.env.ARDIA_SIDE_CHAT_BROWSER_GROUP) ||
+    PARENT_BROWSER_GROUP ||
+    normalizeBrowserGroup(hint) ||
+    "non-ardia"
+  );
+}
+
+const NON_ARDIA_CONTEXT_LINE =
+  "[Browser: Non-Ardia — live browser control via the ardia CLI is only available in the Ardia browser and is NOT supported here. Do not run ardia commands or try to control the user's browser tabs. Rely on the tab context, selected text, and page links provided above, plus webfetch/websearch tools.]";
+
+// Caps for extension-captured page content (non-ardia group only).
+const ACTIVE_TAB_CONTENT_MAX_CHARS = 12000;
+const REFERENCED_TAB_CONTENT_MAX_CHARS = 4000;
+
+function formatTabLinks(links) {
+  if (!Array.isArray(links) || links.length === 0) return "";
+  const parts = links
+    .filter((l) => l && typeof l.href === "string")
+    .slice(0, 50)
+    .map((l) => `${String(l.text || l.href).slice(0, 80)} <${l.href}>`);
+  return parts.join("; ").slice(0, 2500);
+}
+
+function pushTabContentLines(lines, label, tab, maxChars) {
+  const content = typeof tab?.content === "string" ? tab.content.trim() : "";
+  if (!content) return;
+  lines.push(`[${label} Content:\n"""\n${content.slice(0, maxChars)}\n"""]`);
+  const links = formatTabLinks(tab.links);
+  if (links) lines.push(`[${label} Links: ${links}]`);
+}
 const UPLOAD_DIR = path.join(os.tmpdir(), "ardia-side-chat-uploads");
 
 function findRealArdiaBin() {
@@ -65,18 +127,23 @@ function ensureArdiaGuardBin() {
 const GUARD_BIN_DIR = ensureArdiaGuardBin();
 const REAL_ARDIA_BIN = findRealArdiaBin();
 
-// Ensure guarded ardia shim + opencode + real ardia (~/.local/bin) are on PATH when launched by Ardia
-const EXTRA_PATHS = [
-  ...(GUARD_BIN_DIR ? [GUARD_BIN_DIR] : []),
-  path.join(HOME, ".opencode", "bin"),
-  path.join(HOME, ".local", "bin"),
-  "/opt/homebrew/bin",
-  "/usr/local/bin",
-];
+// PATH for spawned children. The guarded ardia shim is only put on PATH in the
+// ardia group; non-ardia runs must never resolve `ardia` to the guard shim.
+function childPathForGroup(isArdiaGroup) {
+  return [
+    ...(isArdiaGroup && GUARD_BIN_DIR ? [GUARD_BIN_DIR] : []),
+    path.join(HOME, ".opencode", "bin"),
+    path.join(HOME, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    process.env.PATH || "/usr/bin:/bin",
+  ].join(":");
+}
+
 const CHILD_ENV = {
   ...process.env,
   ARDIA_REAL_BIN: REAL_ARDIA_BIN,
-  PATH: [...EXTRA_PATHS, process.env.PATH || "/usr/bin:/bin"].join(":"),
+  PATH: childPathForGroup(true),
 };
 
 let activeChild = null;
@@ -132,7 +199,7 @@ function runCommandCapture(bin, args) {
   });
 }
 
-async function handlePing() {
+async function handlePing(msg) {
   let ardiaAvailable = false;
   try {
     await runCommandCapture("which", ["ardia"]);
@@ -140,10 +207,14 @@ async function handlePing() {
   } catch {
     ardiaAvailable = false;
   }
+  const browserGroup = resolveBrowserGroup(msg?.browserGroup);
   sendMessage({
     type: "pong",
     opencodeAvailable: fs.existsSync(OPENCODE_BIN),
     ardiaAvailable,
+    browserGroup,
+    // Live browser tools exist only in the ardia group, and only with the CLI present.
+    browserToolsAvailable: browserGroup === "ardia" && ardiaAvailable,
   });
 }
 
@@ -248,7 +319,9 @@ function handleSendMessage(msg) {
     fn();
   }
 
-  const { sessionId, fork, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, autoCloseBrowseTabs, blockedWebsites: rawBlocked, archived, agent, cwd } = msg;
+  const { sessionId, fork, model, prompt, files, tabContext, selectedQuote, extraTabs, autoApprove, autoCloseBrowseTabs, blockedWebsites: rawBlocked, archived, agent, cwd, browserGroup: rawBrowserGroup } = msg;
+  const browserGroup = resolveBrowserGroup(rawBrowserGroup);
+  const isArdiaGroup = browserGroup === "ardia";
   if (!prompt || !String(prompt).trim()) {
     sendMessage({ type: "error", message: "Empty prompt." });
     return;
@@ -269,20 +342,33 @@ function handleSendMessage(msg) {
   }
 
   let contextLines = [];
+  if (!isArdiaGroup) {
+    contextLines.push(NON_ARDIA_CONTEXT_LINE);
+  }
   if (blockedWebsites.length > 0) {
     contextLines.push(
       `[Blocked Websites Policy: NEVER read, fetch, search, open, or inspect any URL, domain, or open tab matching: ${blockedWebsites.join(", ")}.]`
     );
   }
   if (tabContext && (tabContext.title || tabContext.url)) {
-    contextLines.push(`[Active Ardia Tab: "${tabContext.title || ""}" (${tabContext.url || ""})]`);
+    const tabLabel = isArdiaGroup ? "Active Ardia Tab" : "Active Tab";
+    contextLines.push(`[${tabLabel}: "${tabContext.title || ""}" (${tabContext.url || ""})]`);
   }
   if (selectedQuote && String(selectedQuote).trim()) {
     contextLines.push(`[Selected Text from Page:\n"""\n${String(selectedQuote).trim()}\n"""]`);
   }
+  // Extension-captured page content is a non-ardia affordance (the ardia group
+  // reads pages itself via the CLI), so it is injected only there — defense in
+  // depth alongside the extension-side fetch gate.
+  if (!isArdiaGroup && tabContext) {
+    pushTabContentLines(contextLines, "Active Tab", tabContext, ACTIVE_TAB_CONTENT_MAX_CHARS);
+  }
   if (Array.isArray(extraTabs) && extraTabs.length > 0) {
     for (const t of extraTabs) {
       if (t?.url) contextLines.push(`[Referenced Tab: "${t.title || ""}" (${t.url})]`);
+      if (!isArdiaGroup && t?.content) {
+        pushTabContentLines(contextLines, "Referenced Tab", t, REFERENCED_TAB_CONTENT_MAX_CHARS);
+      }
     }
   }
   let finalPrompt = String(prompt).trim();
@@ -320,7 +406,7 @@ function handleSendMessage(msg) {
   let usedArdiaBrowse = false;
   let browseCleaned = false;
   const triggerBrowseCleanup = () => {
-    if (browseCleaned) return;
+    if (!isArdiaGroup || browseCleaned) return;
     browseCleaned = true;
     if (shouldAutoClose && usedArdiaBrowse) {
       cleanupBrowseSession(browseSession);
@@ -330,8 +416,13 @@ function handleSendMessage(msg) {
   const child = spawn(OPENCODE_BIN, args, {
     env: {
       ...CHILD_ENV,
-      AGENT_BROWSER_SESSION: browseSession,
-      ARDIA_BLOCKED_WEBSITES: JSON.stringify(blockedWebsites),
+      PATH: childPathForGroup(isArdiaGroup),
+      ...(isArdiaGroup
+        ? {
+            AGENT_BROWSER_SESSION: browseSession,
+            ARDIA_BLOCKED_WEBSITES: JSON.stringify(blockedWebsites),
+          }
+        : {}),
     },
     cwd: runCwd,
     stdio: ["ignore", "pipe", "pipe"],
@@ -529,7 +620,7 @@ process.stdin.on("data", (chunk) => {
 
     switch (msg.type) {
       case "ping":
-        handlePing();
+        handlePing(msg);
         break;
       case "list_models":
         handleListModels();

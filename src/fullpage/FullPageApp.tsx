@@ -7,8 +7,10 @@ import {
   mergeAppSettings,
   migrateDefaultQuickPrompts,
 } from "../shared/constants";
+import { normalizeBrowserGroup, resolveBrowserGroupHint } from "../shared/browserGroup";
+import { fetchPageContext, withPageContext } from "../shared/pageContext";
 import { matchesShortcut } from "../shared/shortcuts";
-import { findBlockedTokenInText } from "../shared/siteBlock";
+import { findBlockedTokenInText, isUrlBlocked } from "../shared/siteBlock";
 import { createTextStreamer, type TextStreamer } from "../shared/stream";
 import { useOpenTabs } from "../shared/useOpenTabs";
 import type {
@@ -16,6 +18,7 @@ import type {
   AttachmentItem,
   ChatEntry,
   ChatMessage,
+  HostStatus,
   ModelInfo,
   QuickPrompt,
   TabContext,
@@ -43,6 +46,15 @@ export const FullPageApp: React.FC = () => {
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
   const [connected, setConnected] = useState(true);
+  const [hostStatus, setHostStatus] = useState<HostStatus>({
+    connected: true,
+    opencodeAvailable: false,
+    ardiaAvailable: false,
+    browserGroup: "non-ardia",
+    browserToolsAvailable: false,
+    error: null,
+  });
+  const browserGroupRef = useRef<"ardia" | "non-ardia">("non-ardia");
 
   const [chatHistory, setChatHistory] = useState<Record<string, ChatEntry>>({});
   const [currentKey, setCurrentKey] = useState<string | null>(null);
@@ -183,6 +195,19 @@ export const FullPageApp: React.FC = () => {
 
       port.onMessage.addListener((msg) => {
         switch (msg.type) {
+          case "pong": {
+            const confirmedGroup = normalizeBrowserGroup(msg.browserGroup);
+            if (confirmedGroup) browserGroupRef.current = confirmedGroup;
+            setHostStatus((s) => ({
+              ...s,
+              connected: true,
+              opencodeAvailable: Boolean(msg.opencodeAvailable),
+              ardiaAvailable: Boolean(msg.ardiaAvailable),
+              browserGroup: confirmedGroup ?? s.browserGroup,
+              browserToolsAvailable: Boolean(msg.browserToolsAvailable),
+            }));
+            break;
+          }
           case "models": {
             const list: ModelInfo[] = (msg.models || []).map((m: string | ModelInfo) =>
               typeof m === "string"
@@ -273,6 +298,12 @@ export const FullPageApp: React.FC = () => {
         setIsStreaming(false);
       });
 
+      void resolveBrowserGroupHint(stateRef.current.settings.browserMode).then((group) => {
+        browserGroupRef.current = group;
+        try {
+          port?.postMessage({ type: "ping", browserGroup: group });
+        } catch {}
+      });
       port.postMessage({ type: "list_models" });
     } catch {
       setConnected(false);
@@ -328,7 +359,11 @@ export const FullPageApp: React.FC = () => {
         )
       : [];
 
-  const dispatchToHost = (apiPrompt: string, files: AttachmentItem[] = []) => {
+  const dispatchToHost = (
+    apiPrompt: string,
+    files: AttachmentItem[] = [],
+    tabContext: TabContext | null = null
+  ) => {
     if (!portRef.current) return;
     setIsStreaming(true);
     const startedAt = Date.now();
@@ -368,9 +403,11 @@ export const FullPageApp: React.FC = () => {
       files,
       autoApprove: true,
       autoCloseBrowseTabs: settings.autoCloseBrowseTabs !== false,
+      tabContext,
       blockedWebsites: settings.blockedWebsites || [],
       agent: settings.agent,
       cwd: settings.cwd,
+      browserGroup: browserGroupRef.current,
     });
   };
 
@@ -383,7 +420,7 @@ export const FullPageApp: React.FC = () => {
     const trimmedMsgs = messages.slice(0, userIdx + 1);
     setMessages(trimmedMsgs);
     persist({ messages: trimmedMsgs });
-    dispatchToHost(userMsg.text);
+    dispatchToHost(userMsg.text, [], userMsg.tabContext || null);
   };
 
   const handleEditMessage = (userIdx: number, newText: string) => {
@@ -393,10 +430,10 @@ export const FullPageApp: React.FC = () => {
     const trimmedMsgs = [...messages.slice(0, userIdx), { ...oldMsg, text: newText }];
     setMessages(trimmedMsgs);
     persist({ messages: trimmedMsgs });
-    dispatchToHost(newText);
+    dispatchToHost(newText, [], oldMsg.tabContext || null);
   };
 
-  const sendPrompt = () => {
+  const sendPrompt = async () => {
     if (isStreaming) {
       portRef.current?.postMessage({ type: "abort" });
       return;
@@ -416,6 +453,45 @@ export const FullPageApp: React.FC = () => {
       return;
     }
 
+    // Snapshot + clear composer immediately; context capture below is async.
+    const filesToSend = attachments.slice();
+    const attachmentsSnapshot = attachments.map((a) => ({
+      name: a.name,
+      mime: a.mime,
+      previewUrl: a.previewUrl,
+    }));
+    setPrompt("");
+    setActiveQuickPrompt(null);
+    setSlashQuery(null);
+    setAttachments([]);
+    if (inputRef.current) inputRef.current.style.height = "auto";
+
+    // Non-ardia group: attach active-tab title/URL plus readable page content.
+    // Blocked active tabs simply get no context (full-page sends had none before).
+    let tabContext: TabContext | null = null;
+    if (settings.includeTabByDefault && browserGroupRef.current !== "ardia") {
+      try {
+        const [at] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (at?.id != null && at.url && !isUrlBlocked(at.url, settings.blockedWebsites)) {
+          let domain = "";
+          try {
+            domain = new URL(at.url).hostname;
+          } catch {}
+          const base: TabContext = {
+            id: at.id,
+            title: at.title || "",
+            url: at.url,
+            domain,
+            favIconUrl: at.favIconUrl,
+          };
+          const pc = await fetchPageContext(at.id);
+          tabContext = pc ? withPageContext(base, pc) : base;
+        }
+      } catch {
+        tabContext = null;
+      }
+    }
+
     const key = currentKey || sessionId || `local-${Date.now()}`;
     const nextTitle =
       chatTitle === "New chat"
@@ -424,7 +500,8 @@ export const FullPageApp: React.FC = () => {
     const userMsg: ChatMessage = {
       role: "user",
       text: apiPrompt,
-      attachments: attachments.map((a) => ({ name: a.name, mime: a.mime, previewUrl: a.previewUrl })),
+      tabContext,
+      attachments: attachmentsSnapshot,
     };
     const nextMsgs = [...messages, userMsg];
 
@@ -433,13 +510,7 @@ export const FullPageApp: React.FC = () => {
     setMessages(nextMsgs);
     persist({ key, title: nextTitle, messages: nextMsgs });
 
-    const filesToSend = attachments.slice();
-    setPrompt("");
-    setActiveQuickPrompt(null);
-    setSlashQuery(null);
-    setAttachments([]);
-    if (inputRef.current) inputRef.current.style.height = "auto";
-    dispatchToHost(apiPrompt, filesToSend);
+    dispatchToHost(apiPrompt, filesToSend, tabContext);
   };
 
   // Compute References for Right Inspector
@@ -501,7 +572,7 @@ export const FullPageApp: React.FC = () => {
         <div className="sidebar-top">
           <div className="brand">
             <img src="/icon.svg" alt="" className="brand-icon" />
-            <span>Ardia Chat</span>
+            <span>Chat</span>
           </div>
           <div className="sidebar-top-actions">
             <button className="icon-btn" type="button" title="Settings" onClick={() => setSettingsOpen(true)}>
@@ -631,7 +702,7 @@ export const FullPageApp: React.FC = () => {
         <section ref={canvasRef} className="chat-canvas">
           {messages.length === 0 && !liveWork && streamingText === null ? (
             <div className="empty-state">
-              <div className="empty-title">Ardia Chat</div>
+              <div className="empty-title">Chat</div>
               <div className="empty-sub">Select a previous chat on the left or start a new conversation below.</div>
             </div>
           ) : (
@@ -703,7 +774,7 @@ export const FullPageApp: React.FC = () => {
               ref={inputRef}
               className="prompt-input"
               rows={1}
-              placeholder={activeQuickPrompt ? "Add extra instructions (optional)..." : "Give Ardia a task or ask anything, / for prompts..."}
+              placeholder={activeQuickPrompt ? "Add extra instructions (optional)..." : "Give Chat a task or ask anything, / for prompts..."}
               value={prompt}
               onChange={(e) => {
                 const val = e.target.value;
@@ -951,6 +1022,8 @@ export const FullPageApp: React.FC = () => {
           chrome.storage.local.set({ quickPrompts: next });
         }}
         models={models}
+        hostStatus={hostStatus}
+        showStatusPills
         showDeleteAll
         onDeleteAllChats={() => {
           setChatHistory({});

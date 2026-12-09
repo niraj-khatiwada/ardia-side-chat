@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+### Added
+- **Dual-Browser Support (ardia / non-ardia groups):** The extension now loads in any Chromium browser, not just Ardia. Browsers resolve into exactly two groups — `ardia` (full live-tab control via the `ardia browse` CLI) and `non-ardia` (any other Chromium browser; CLI features unsupported there) — with no per-browser code paths. Detection is dynamic and safe-defaulting to non-ardia: Settings override (`Browser Mode: Auto/Ardia/Non-Ardia`) → extension hint (`ardia://` tab / UA token) → native-host parent-process confirmation reported back on `ping`. In the non-ardia group the agent is instructed not to use `ardia` commands, the CLI guard shim/session cleanup never engages, and Settings shows a neutral "Live tab control: Ardia only" status instead of an error.
+- **Page-Context Capture (non-ardia):** In non-Ardia browsers the extension captures readable page text (capped) and links from the active/`@` tabs at send time — via the content script with a `scripting.executeScript` fallback — and the host injects it into the prompt so the agent can read logged-in pages without the ardia CLI. Blocked sites are refused in-page as well. The ardia group is unchanged: it never captures content and the host ignores it there.
+- **Dynamic Native-Host Registration:** `host/install.sh` now scans for installed Chromium-family browsers and registers the host with each one's `NativeMessagingHosts` folder (with a Chromium/Chrome fallback), instead of hard-coding two locations.
+
+### Changed
+- **Renamed to Chat:** Extension display name, titles, placeholders, notifications, and tooltips now say "Chat" (internal identifiers — extension key/ID, native-host name, workspace paths — are unchanged so existing installs keep working).
+- **Full-Page Tab Context:** Full-Page sends now attach the active tab (title/URL, plus captured content in the non-ardia group) like the side panel, reusing it on regenerate/edit; Settings status pills are shown in Full-Page.
+
 ## [0.2.2] - 2026-12-07
 
 ### Added

@@ -1,6 +1,6 @@
 import { DEFAULT_SHORTCUTS } from "./shortcuts";
 import { normalizeBlockedWebsites } from "./siteBlock";
-import type { AppSettings, QuickPrompt, ThemeMode } from "./types";
+import type { AppSettings, BrowserModePreference, QuickPrompt, ThemeMode } from "./types";
 
 export const HOST_NAME = "com.ardia.opencode_host";
 
@@ -18,14 +18,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notifyWhenDone: true,
   autoCloseBrowseTabs: true,
   isolateChatPerTab: true,
+  browserMode: "auto",
   shortcuts: { ...DEFAULT_SHORTCUTS },
   blockedWebsites: [],
 };
 
 export function mergeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  const browserMode: BrowserModePreference =
+    raw?.browserMode === "ardia" || raw?.browserMode === "non-ardia" || raw?.browserMode === "auto"
+      ? raw.browserMode
+      : "auto";
   return {
     ...DEFAULT_SETTINGS,
     ...(raw || {}),
+    browserMode,
     shortcuts: {
       ...DEFAULT_SHORTCUTS,
       ...(raw?.shortcuts || {}),

@@ -157,7 +157,7 @@ export function installSelectionPopover(): void {
   const dotBtn = document.createElement("button");
   dotBtn.className = "dot-btn";
   dotBtn.type = "button";
-  dotBtn.title = "Ardia Chat";
+  dotBtn.title = "Chat";
   dotBtn.innerHTML = `<img src="${chrome.runtime.getURL("icon.svg")}" alt="" />`;
 
   const popover = document.createElement("div");
@@ -166,7 +166,7 @@ export function installSelectionPopover(): void {
     <div class="actions"></div>
     <div class="result-box"></div>
     <div class="input-row">
-      <button type="button" class="continue-btn hidden" title="Continue in Ardia Chat">${CONTINUE_SVG}</button>
+      <button type="button" class="continue-btn hidden" title="Continue in Chat">${CONTINUE_SVG}</button>
       <input type="text" class="inline-input" placeholder="What would you like to do?" />
       <button type="button" class="send-btn" title="Run">
         <svg viewBox="0 0 20 20" fill="none"><path d="M10 15V5.5m0 0L6 9.5m4-4 4 4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>

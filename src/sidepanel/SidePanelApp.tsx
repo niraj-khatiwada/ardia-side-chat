@@ -7,6 +7,8 @@ import {
   mergeAppSettings,
   migrateDefaultQuickPrompts,
 } from "../shared/constants";
+import { normalizeBrowserGroup, resolveBrowserGroupHint } from "../shared/browserGroup";
+import { fetchPageContext, withPageContext } from "../shared/pageContext";
 import { matchesShortcut } from "../shared/shortcuts";
 import { findBlockedTokenInText, findMatchingBlockRule, isUrlBlocked } from "../shared/siteBlock";
 import { createTextStreamer, type TextStreamer } from "../shared/stream";
@@ -69,8 +71,12 @@ export const SidePanelApp: React.FC = () => {
     connected: false,
     opencodeAvailable: false,
     ardiaAvailable: false,
+    browserGroup: "non-ardia",
+    browserToolsAvailable: false,
     error: null,
   });
+  // Latest resolved/confirmed browser group ("ardia" | "non-ardia") for host payloads.
+  const browserGroupRef = useRef<"ardia" | "non-ardia">("non-ardia");
 
   const [chatHistory, setChatHistory] = useState<Record<string, ChatEntry>>({});
   const [localChatKey, setLocalChatKey] = useState<string | null>(null);
@@ -140,6 +146,17 @@ export const SidePanelApp: React.FC = () => {
   }, []);
 
   const controlPortRef = useRef<chrome.runtime.Port | null>(null);
+
+  // Keep the browser-group hint in sync with the user's browserMode preference.
+  useEffect(() => {
+    let cancelled = false;
+    void resolveBrowserGroupHint(settings.browserMode).then((group) => {
+      if (!cancelled) browserGroupRef.current = group;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.browserMode]);
   const runsRef = useRef<Map<string, ActiveRun>>(new Map());
   const chatHistoryRef = useRef<Record<string, ChatEntry>>({});
   const tabSessionsRef = useRef<Record<string, string>>({});
@@ -469,14 +486,19 @@ export const SidePanelApp: React.FC = () => {
 
       port.onMessage.addListener((msg) => {
         switch (msg.type) {
-          case "pong":
+          case "pong": {
+            const confirmedGroup = normalizeBrowserGroup(msg.browserGroup);
+            if (confirmedGroup) browserGroupRef.current = confirmedGroup;
             setHostStatus((s) => ({
               ...s,
               opencodeAvailable: Boolean(msg.opencodeAvailable),
               ardiaAvailable: Boolean(msg.ardiaAvailable),
+              browserGroup: confirmedGroup ?? s.browserGroup,
+              browserToolsAvailable: Boolean(msg.browserToolsAvailable),
               error: msg.opencodeAvailable ? null : "OpenCode CLI not found at ~/.opencode/bin/opencode.",
             }));
             break;
+          }
 
           case "models": {
             const list: ModelInfo[] = (msg.models || []).map((m: string | ModelInfo) =>
@@ -508,7 +530,12 @@ export const SidePanelApp: React.FC = () => {
         setHostStatus((s) => ({ ...s, connected: false, error: `OpenCode host offline: ${err}\nRun host/install.sh and reload.` }));
       });
 
-      port.postMessage({ type: "ping" });
+      void resolveBrowserGroupHint(stateRef.current.settings.browserMode).then((group) => {
+        browserGroupRef.current = group;
+        try {
+          port?.postMessage({ type: "ping", browserGroup: group });
+        } catch {}
+      });
       port.postMessage({ type: "list_models" });
     } catch (err) {
       setHostStatus((s) => ({ ...s, connected: false, error: `Failed to connect: ${(err as Error).message}` }));
@@ -745,7 +772,7 @@ export const SidePanelApp: React.FC = () => {
         chrome.notifications.create(`ardia-done-${Date.now()}`, {
           type: "basic",
           iconUrl: chrome.runtime.getURL("icon.png"),
-          title: run.title !== "New chat" ? run.title : "Ardia Chat",
+          title: run.title !== "New chat" ? run.title : "Chat",
           message: preview || "OpenCode finished your task.",
         });
       }
@@ -907,6 +934,7 @@ export const SidePanelApp: React.FC = () => {
       blockedWebsites: settings.blockedWebsites || [],
       agent: settings.agent,
       cwd: settings.cwd,
+      browserGroup: browserGroupRef.current,
     });
     setTimeout(scrollToBottom, 20);
   };
@@ -956,7 +984,7 @@ export const SidePanelApp: React.FC = () => {
     });
   };
 
-  const sendCurrentPrompt = () => {
+  const sendCurrentPrompt = async () => {
     if (activeTab?.url && isUrlBlocked(activeTab.url, settings.blockedWebsites)) {
       showToast("AI features are blocked on this website.");
       return;
@@ -990,29 +1018,18 @@ export const SidePanelApp: React.FC = () => {
       return;
     }
 
-    const chatKey = localChatKey || sessionId || `local-${Date.now()}`;
-    const nextTitle =
-      !sessionId && sessionTitle === "New chat"
-        ? apiPrompt.replace(/\n/g, " ").slice(0, 32) + (apiPrompt.length > 32 ? "…" : "")
-        : sessionTitle;
-
-    const userMsg: ChatMessage = {
-      role: "user",
-      text: apiPrompt,
-      tabContext: includeTabContext && activeTab ? { ...activeTab } : null,
-      extraTabs: mentionedTabs.slice(),
-      attachments: attachments.map((a) => ({ name: a.name, displayName: a.displayName, mime: a.mime, previewUrl: a.previewUrl })),
-    };
-    const nextMsgs = [...messages, userMsg];
-
-    setLocalChatKey(chatKey);
-    setSessionTitle(nextTitle);
-    setMessages(nextMsgs);
-    persistChat({ key: chatKey, title: nextTitle, messages: nextMsgs });
-
+    // Snapshot composer state and clear it immediately — page-context capture
+    // below is async and must not make send feel laggy.
     const filesToSend = attachments.slice();
-    const extraTabsToSend = mentionedTabs.slice();
+    const attachmentsSnapshot = attachments.map((a) => ({
+      name: a.name,
+      displayName: a.displayName,
+      mime: a.mime,
+      previewUrl: a.previewUrl,
+    }));
+    const mentionedSnapshot = mentionedTabs.slice();
     const quoteToSend = selectedQuote || "";
+    const blockedWebsites = settings.blockedWebsites || [];
 
     setPrompt("");
     setActiveQuickPrompt(null);
@@ -1022,6 +1039,45 @@ export const SidePanelApp: React.FC = () => {
     setSelectedQuote(null);
     if (inputRef.current) inputRef.current.style.height = "auto";
 
+    // Non-ardia group: attach readable page content so the agent can read
+    // logged-in pages without the ardia CLI. Ardia group never fetches this —
+    // the agent reads pages itself there, and the host ignores content anyway.
+    let tabContext: TabContext | null = includeTabContext && activeTab ? { ...activeTab } : null;
+    let extraTabsToSend = mentionedSnapshot;
+    if (browserGroupRef.current !== "ardia") {
+      if (tabContext?.id != null && !isUrlBlocked(tabContext.url, blockedWebsites)) {
+        const pc = await fetchPageContext(tabContext.id);
+        if (pc) tabContext = withPageContext(tabContext, pc);
+      }
+      extraTabsToSend = await Promise.all(
+        mentionedSnapshot.map(async (t) => {
+          if (t.id == null || isUrlBlocked(t.url, blockedWebsites)) return t;
+          const pc = await fetchPageContext(t.id);
+          return pc ? withPageContext(t, pc) : t;
+        })
+      );
+    }
+
+    const chatKey = localChatKey || sessionId || `local-${Date.now()}`;
+    const nextTitle =
+      !sessionId && sessionTitle === "New chat"
+        ? apiPrompt.replace(/\n/g, " ").slice(0, 32) + (apiPrompt.length > 32 ? "…" : "")
+        : sessionTitle;
+
+    const userMsg: ChatMessage = {
+      role: "user",
+      text: apiPrompt,
+      tabContext,
+      extraTabs: extraTabsToSend,
+      attachments: attachmentsSnapshot,
+    };
+    const nextMsgs = [...messages, userMsg];
+
+    setLocalChatKey(chatKey);
+    setSessionTitle(nextTitle);
+    setMessages(nextMsgs);
+    persistChat({ key: chatKey, title: nextTitle, messages: nextMsgs });
+
     dispatchToHost(apiPrompt, {
       chatKey,
       chatSessionId: sessionId,
@@ -1029,7 +1085,7 @@ export const SidePanelApp: React.FC = () => {
       chatTitle: nextTitle,
       initialMessages: nextMsgs,
       initialTokens: totalTokens,
-      tabContext: includeTabContext ? activeTab : null,
+      tabContext,
       extraTabs: extraTabsToSend,
       selectedQuote: quoteToSend,
       files: filesToSend,
@@ -1266,7 +1322,7 @@ export const SidePanelApp: React.FC = () => {
         <header className="topbar">
           <div className="session-picker-wrap">
             <span className="session-title" style={{ paddingLeft: 6, color: "var(--text-secondary)", fontSize: 13 }}>
-              Ardia Chat
+              Chat
             </span>
           </div>
           <div className="topbar-actions">
@@ -1558,7 +1614,7 @@ export const SidePanelApp: React.FC = () => {
             ref={inputRef}
             className="prompt-input"
             rows={1}
-            placeholder={activeQuickPrompt ? "Add extra instructions (optional)..." : "Give Ardia a task or ask anything, / for prompts, @ for tabs..."}
+            placeholder={activeQuickPrompt ? "Add extra instructions (optional)..." : "Give Chat a task or ask anything, / for prompts, @ for tabs..."}
             value={prompt}
             onChange={(e) => { void handlePromptChange(e.target.value); }}
             onKeyDown={(e) => {

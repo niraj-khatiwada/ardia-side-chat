@@ -1,3 +1,4 @@
+import { resolveBrowserGroupHint } from "../shared/browserGroup";
 import { HOST_NAME } from "../shared/constants";
 import { findMatchingBlockRule, isUrlBlocked, normalizeBlockedWebsites } from "../shared/siteBlock";
 import type { ChatEntry, ChatMessage } from "../shared/types";
@@ -394,18 +395,23 @@ chrome.runtime.onConnect.addListener((contentPort) => {
           ? msg.prompt
           : `${msg.prompt}\n\nSelected text:\n"""\n${msg.selectedText || ""}\n"""\n\nAnswer directly and concisely based on the selected text above. Do not use browser tools unless explicitly asked.`;
 
-        hostPort.postMessage({
-          type: "send_message",
-          sessionId: msg.sessionId || null,
-          model,
-          prompt: inlinePrompt,
-          selectedQuote: "",
-          tabContext: null,
-          autoApprove: false,
-          archived: true,
-          blockedWebsites: blocked,
-          agent: (settings.agent as string) || "",
-          cwd: (settings.cwd as string) || "~/ardia-side-chat",
+        void resolveBrowserGroupHint(
+          (settings.browserMode as "auto" | "ardia" | "non-ardia" | undefined) || "auto"
+        ).then((browserGroup) => {
+          hostPort?.postMessage({
+            type: "send_message",
+            sessionId: msg.sessionId || null,
+            model,
+            prompt: inlinePrompt,
+            selectedQuote: "",
+            tabContext: null,
+            autoApprove: false,
+            archived: true,
+            blockedWebsites: blocked,
+            agent: (settings.agent as string) || "",
+            cwd: (settings.cwd as string) || "~/ardia-side-chat",
+            browserGroup,
+          });
         });
       });
     } else if (msg?.type === "abort" && hostPort) {

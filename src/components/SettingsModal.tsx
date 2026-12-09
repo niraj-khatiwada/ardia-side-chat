@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { AppSettings, HostStatus, ModelInfo, QuickPrompt, ThemeMode } from "../shared/types";
+import type {
+  AppSettings,
+  BrowserModePreference,
+  HostStatus,
+  ModelInfo,
+  QuickPrompt,
+  ThemeMode,
+} from "../shared/types";
 import { formatModelName } from "../shared/constants";
 import {
   DEFAULT_SHORTCUTS,
@@ -192,6 +199,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  // Effective browser group: host-confirmed status wins, then explicit preference.
+  // Unknown (host offline, auto) keeps legacy Ardia UI visible.
+  const effectiveBrowserGroup =
+    hostStatus?.browserGroup ??
+    (draft.browserMode === "non-ardia" || draft.browserMode === "ardia" ? draft.browserMode : null);
+  const showAutoCloseBrowseTabs = effectiveBrowserGroup !== "non-ardia";
+
   const chatModelObj = models.find((m) => m.id === draft.defaultModel) || null;
   const chatVariants = draft.defaultModel ? chatModelObj?.variants || [] : [];
   const selModelObj = models.find((m) => m.id === draft.selectionModel) || null;
@@ -272,9 +286,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span className={`status-pill ${hostStatus.opencodeAvailable ? "ok" : "warn"}`}>
                   {hostStatus.opencodeAvailable ? "OpenCode ready" : "OpenCode missing"}
                 </span>
-                <span className={`status-pill ${hostStatus.ardiaAvailable ? "ok" : "warn"}`}>
-                  {hostStatus.ardiaAvailable ? "Ardia CLI ready" : "Ardia CLI missing"}
-                </span>
+                {effectiveBrowserGroup === "non-ardia" ? (
+                  <span className="status-pill" title="Live browser control (ardia CLI) is only available in the Ardia browser">
+                    Live tab control: Ardia only
+                  </span>
+                ) : (
+                  <span className={`status-pill ${hostStatus.ardiaAvailable ? "ok" : "warn"}`}>
+                    {hostStatus.ardiaAvailable ? "Ardia CLI ready" : "Ardia CLI missing"}
+                  </span>
+                )}
               </div>
             )}
             <button className="icon-btn" type="button" title="Close settings" onClick={onClose}>
@@ -331,6 +351,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
 
               <label className="setting-field">
+                <span className="setting-label">Browser Mode</span>
+                <select
+                  className="setting-input setting-select"
+                  value={draft.browserMode || "auto"}
+                  onChange={(e) => setDraft({ ...draft, browserMode: e.target.value as BrowserModePreference })}
+                >
+                  <option value="auto">Auto (detect)</option>
+                  <option value="ardia">Ardia</option>
+                  <option value="non-ardia">Non-Ardia (other Chromium browsers)</option>
+                </select>
+                <span className="setting-hint">
+                  Ardia group gets live browser control via the ardia CLI. Non-Ardia browsers use chat, selection, and capture only.
+                </span>
+              </label>
+
+              <label className="setting-field">
                 <span className="setting-label">Working Directory</span>
                 <input
                   className="setting-input"
@@ -377,17 +413,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </label>
 
-              <label className="setting-toggle">
-                <span>
-                  <span className="setting-label">Auto-Close Research Tabs</span>
-                  <span className="setting-hint">Automatically close background tabs opened by ardia browse when done</span>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={draft.autoCloseBrowseTabs !== false}
-                  onChange={(e) => setDraft({ ...draft, autoCloseBrowseTabs: e.target.checked })}
-                />
-              </label>
+              {showAutoCloseBrowseTabs && (
+                <label className="setting-toggle">
+                  <span>
+                    <span className="setting-label">Auto-Close Research Tabs</span>
+                    <span className="setting-hint">Automatically close background tabs opened by ardia browse when done</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.autoCloseBrowseTabs !== false}
+                    onChange={(e) => setDraft({ ...draft, autoCloseBrowseTabs: e.target.checked })}
+                  />
+                </label>
+              )}
 
               <label className="setting-toggle">
                 <span>
@@ -407,7 +445,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="danger-full-btn"
                     type="button"
                     onClick={() => {
-                      if (window.confirm("Delete all saved conversations in Ardia Chat? This cannot be undone.")) {
+                      if (window.confirm("Delete all saved conversations in Chat? This cannot be undone.")) {
                         onDeleteAllChats();
                         onClose();
                       }
@@ -584,13 +622,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="settings-pane">
               <div className="shortcut-section">
                 <div className="shortcut-section-header">
-                  <span className="setting-label">Browser Shortcut (Managed by Ardia)</span>
+                  <span className="setting-label">Browser Shortcut (Managed by Browser)</span>
                 </div>
                 <div className="shortcut-row">
                   <div className="shortcut-meta">
                     <div className="shortcut-name">Open Side Panel</div>
                     <div className="shortcut-desc">
-                      Ardia controls this global shortcut in Extension Shortcuts or Ardia Settings.
+                      Your browser controls this global shortcut in Extension Shortcuts or browser settings.
                     </div>
                   </div>
                   <button
