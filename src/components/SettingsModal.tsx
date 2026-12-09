@@ -281,22 +281,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="settings-header">
           <span className="settings-title">Settings</span>
           <div className="settings-header-right">
-            {showStatusPills && hostStatus && (
-              <div className="setting-status-row">
-                <span className={`status-pill ${hostStatus.opencodeAvailable ? "ok" : "warn"}`}>
-                  {hostStatus.opencodeAvailable ? "OpenCode ready" : "OpenCode missing"}
-                </span>
-                {effectiveBrowserGroup === "non-ardia" ? (
-                  <span className="status-pill" title="Live browser control (ardia CLI) is only available in the Ardia browser">
-                    Live tab control: Ardia only
+            {showStatusPills &&
+              hostStatus?.connected &&
+              (!hostStatus.opencodeAvailable || !hostStatus.browserToolsAvailable) && (
+                <div className="setting-status-row">
+                  <span
+                    className={`status-pill ${
+                      !hostStatus.opencodeAvailable || hostStatus.browserGroup === "ardia" ? "warn" : ""
+                    }`}
+                    title={
+                      !hostStatus.opencodeAvailable
+                        ? "OpenCode CLI was not found — chat cannot run until it is installed."
+                        : hostStatus.browserGroup === "ardia"
+                          ? "Ardia CLI was not found — live browser control is unavailable; chat still works."
+                          : "Live browser control (ardia CLI) is only available in the Ardia browser; chat, selection and capture work normally."
+                    }
+                  >
+                    CLI is not available
                   </span>
-                ) : (
-                  <span className={`status-pill ${hostStatus.ardiaAvailable ? "ok" : "warn"}`}>
-                    {hostStatus.ardiaAvailable ? "Ardia CLI ready" : "Ardia CLI missing"}
-                  </span>
-                )}
-              </div>
-            )}
+                </div>
+              )}
             <button className="icon-btn" type="button" title="Close settings" onClick={onClose}>
               <CloseIcon />
             </button>
